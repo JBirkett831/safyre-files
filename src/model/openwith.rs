@@ -126,7 +126,9 @@ pub fn set_default(file: &Path, mime: &str, id: &str) -> std::io::Result<()> {
                 .all(|c| c.is_ascii_alphanumeric() || "-+._/@".contains(c))
     };
     let (major, minor) = mime.split_once('/').unwrap_or_default();
-    if !plain(mime) || major.is_empty() || minor.is_empty() || minor.contains('/') || !plain(id) {
+    // A desktop id may hold spaces, never at its ends.
+    let id_ok = id.trim() == id && plain(&id.replace(' ', "_"));
+    if !plain(mime) || major.is_empty() || minor.is_empty() || minor.contains('/') || !id_ok {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a file type and app",

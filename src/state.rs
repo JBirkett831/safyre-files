@@ -24,8 +24,10 @@ use crate::{
 };
 
 mod apps;
+mod extras;
 mod picker;
 pub use apps::{AppBusy, Question, Reply};
+pub use extras::{OpenWith, With};
 pub use picker::{Control, Picking};
 
 /// How long zooming in or out takes.
@@ -123,6 +125,8 @@ pub enum Action {
     Uninstall,
     /// The answer to a question about installing.
     Reply(Reply),
+    /// Open with…
+    With(With),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,6 +301,14 @@ pub struct State {
     pub app_busy: Option<AppBusy>,
     /// A question about installing that must be answered.
     pub question: Option<Question>,
+    /// What kind of file a name is (Open with).
+    pub mime: crate::model::mime::MimeDb,
+    /// The `mimeapps.list` files (defaults), most important first.
+    pub mime_lists: Vec<PathBuf>,
+    /// The user's own `mimeapps.list`, where a new default goes.
+    pub user_mimeapps: PathBuf,
+    /// The Open with list, while it is open.
+    pub open_with: Option<OpenWith>,
     cache: Option<Cached>,
     /// What the last frame showed: clicks name items by their place in it.
     drawn: Option<(Place, Contents)>,
@@ -330,6 +342,10 @@ impl State {
             apps_source: None,
             app_busy: None,
             question: None,
+            mime: crate::model::mime::MimeDb::default(),
+            mime_lists: vec![home.join(".config/mimeapps.list")],
+            user_mimeapps: home.join(".config/mimeapps.list"),
+            open_with: None,
             location,
             show_hidden: false,
             scroll: 0.0,
@@ -769,6 +785,17 @@ impl State {
         if let Some(effect) = self.picker_action(&a, now) {
             return effect;
         }
+        // The Open with list must be answered first.
+        if self.open_with.is_some() {
+            return match a {
+                Action::With(w) => self.open_with(w, now),
+                Action::Escape | Action::Dismiss => {
+                    self.open_with = None;
+                    Effect::Redraw
+                }
+                _ => Effect::None,
+            };
+        }
         // A question about installing must be answered first.
         if self.question.is_some() {
             return match a {
@@ -939,6 +966,7 @@ impl State {
             },
             Action::Uninstall => self.ask_uninstall(),
             Action::Reply(_) => Effect::None,
+            Action::With(w) => self.open_with(w, now),
             Action::GoTo => {
                 self.bubble = None;
                 self.typing = Some(Typing {

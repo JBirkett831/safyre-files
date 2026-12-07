@@ -11,7 +11,7 @@ use crate::{
         tree::truncate_label,
     },
     portal::pick::Kind,
-    state::{Choice, Control, Naming, Reply, State},
+    state::{Choice, Control, Naming, Reply, State, With},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,11 +102,14 @@ pub enum Target {
     Hidden,
     /// An answer to a question about installing.
     Reply(Reply),
+    /// In the Open with list.
+    With(With),
 }
 
 /// What can be done with what is carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
+    OpenWith,
     Install,
     Uninstall,
     /// Said instead of Uninstall for what Safyre won't remove.
@@ -122,6 +125,7 @@ pub enum Menu {
 impl Menu {
     pub fn label(self) -> &'static str {
         match self {
+            Menu::OpenWith => "Open with…",
             Menu::Install => "Install",
             Menu::Uninstall => "Uninstall",
             Menu::System => "Part of the system",
@@ -610,16 +614,16 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     if state.picker.is_some() {
         top_of_low = picker_pill(state, scene, frame);
     }
+    let menu = menu(state);
     let low = if state.picker.is_none()
         && (!carried.is_empty() || state.busy.is_some() || state.app_busy.is_some())
     {
         // Too small a window: no cluster (Esc still lets go).
-        fit_low(frame, 330.0, ph)
+        fit_low(frame, (menu.len() as f32 * 70.0).max(330.0), ph)
     } else {
         None
     };
     if let Some((px, py, pw)) = low {
-        let menu = menu(state);
         scene.items.push(Item::Pill {
             x: px,
             y: py,
@@ -729,7 +733,9 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         h: frame.ry * 4.0,
     };
     let overwrite = state.picker.as_ref().and_then(|p| p.overwrite.as_ref());
-    if let Some(q) = &state.question {
+    if let Some(o) = &state.open_with {
+        open_with_list(state, o, scene, frame, &mut modal);
+    } else if let Some(q) = &state.question {
         under = Target::Block;
         let h = ROW * 2.0 + 16.0;
         let (x, y, w) =
@@ -902,6 +908,84 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     scene.targets.extend(modal);
 }
 
+/// The Open with list: the file's name, a row per app, then "always use
+/// it", every app / suited ones, and "More" when they don't all fit.
+fn open_with_list(
+    state: &State,
+    o: &crate::state::OpenWith,
+    scene: &mut Scene,
+    frame: Oval,
+    modal: &mut Vec<(Area, Target)>,
+) {
+    let ui = |x, y, text: &str, max_w, grey| label(x, y, text, UI_SIZE, 1.0, max_w, grey, 1.0);
+    let offered = o.offered(state.apps.len());
+    let first = o.first.min(offered.len().saturating_sub(1));
+    let left = offered.len() - first.min(offered.len());
+    // As many rows as fit (at least one).
+    let mut rows = left.clamp(1, 8);
+    let place = loop {
+        let h = ROW * (rows as f32 + 2.0) + 16.0;
+        if let Some(p) = fit(frame, frame.cx, frame.cy, 300.0, h) {
+            break Some((p, h));
+        }
+        if rows == 1 {
+            break None;
+        }
+        rows -= 1;
+    };
+    let ((x, y, w), h) = place.unwrap_or(((frame.cx, frame.cy, 200.0), ROW * 3.0 + 16.0));
+    scene.items.push(Item::Pill {
+        x,
+        y,
+        w,
+        h,
+        alpha: 1.0,
+    });
+    let top = y - h / 2.0 + 8.0 + ROW / 2.0;
+    let name = truncate_label(&o.name, chars_for(w - 110.0, UI_SIZE));
+    scene
+        .items
+        .push(ui(x, top, &format!("Open “{name}” with"), w - 16.0, 0.35));
+    let shown: Vec<usize> = offered.iter().skip(first).take(rows).copied().collect();
+    if shown.is_empty() {
+        scene
+            .items
+            .push(ui(x, top + ROW, "No apps found", w - 16.0, 0.5));
+    }
+    for (k, &i) in shown.iter().enumerate() {
+        let ry = top + ROW * (k as f32 + 1.0);
+        let app = &state.apps[i];
+        let text = if o.default.as_deref() == Some(app.id.as_str()) {
+            format!("{} · default", app.name)
+        } else {
+            app.name.clone()
+        };
+        scene.items.push(ui(x, ry, &text, w - 16.0, 0.05));
+        modal.push((rect(x, ry, w - 8.0, ROW), Target::With(With::App(i))));
+    }
+    let fy = top + ROW * (rows.max(1) as f32 + 1.0);
+    let mut foot: Vec<(Target, String)> = Vec::new();
+    if o.mime.is_some() {
+        let dot = if o.make_default { "●" } else { "○" };
+        foot.push((Target::With(With::Default), format!("{dot} Always use it")));
+    }
+    if !o.suited.is_empty() {
+        let t = if o.all { "Suited apps" } else { "All apps" };
+        foot.push((Target::With(With::All), t.into()));
+    }
+    if offered.len() > rows {
+        foot.push((Target::With(With::More(shown.len())), "More".into()));
+    }
+    if !foot.is_empty() {
+        let cell = (w - 16.0) / foot.len() as f32;
+        for (k, (t, text)) in foot.iter().enumerate() {
+            let fx = x - w / 2.0 + 8.0 + cell * (k as f32 + 0.5);
+            scene.items.push(ui(fx, fy, text, cell - 4.0, 0.3));
+            modal.push((rect(fx, fy, cell, ROW), *t));
+        }
+    }
+}
+
 /// The picker's pill at the bottom of the oval: the name field or what is
 /// chosen, then the filter, Cancel and Choose/Save; the app's title above.
 /// Returns the top of what it drew.
@@ -1001,6 +1085,9 @@ fn menu(state: &State) -> Vec<Menu> {
         Some((_, crate::model::install::Removal::Remove(_))) => m.push(Menu::Uninstall),
         Some((_, crate::model::install::Removal::System)) => m.push(Menu::System),
         None => {}
+    }
+    if state.can_open_with() {
+        m.push(Menu::OpenWith);
     }
     if state.renamable().is_ok() {
         m.push(Menu::Rename);
@@ -1979,5 +2066,71 @@ mod tests {
                     .any(|t| t.starts_with("Installed. Throw installers away"))
             );
         }
+    }
+
+    #[test]
+    fn open_with_is_modal_and_inside_oval() {
+        let d = home();
+        let mut s = state(d.path());
+        s.apps = (0..12).map(|i| an_app(&format!("App {i:02}"))).collect();
+        s.open_with = Some(crate::state::OpenWith {
+            path: d.path().join("a.png"),
+            name: "a.png".into(),
+            mime: Some("image/png".into()),
+            suited: vec![3, 1],
+            all: false,
+            first: 0,
+            make_default: false,
+            default: Some("App 03.desktop".into()),
+        });
+        for (w, h) in [(W, H), (420.0, 300.0)] {
+            let scene = build(&mut s, w, h, settled());
+            pills_inside(&scene, w, h);
+            let apps = targets_of(&scene, |t| matches!(t, Target::With(With::App(_))));
+            assert_eq!(
+                apps.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+                [Target::With(With::App(3)), Target::With(With::App(1))]
+            );
+            for (a, t) in targets_of(&scene, |t| matches!(t, Target::With(_))) {
+                let (x, y) = centre(&a);
+                assert!(inside_frame(w, h, x, y));
+                assert_eq!(hit(&scene, x, y), t);
+            }
+            assert_eq!(
+                targets_of(&scene, |t| *t == Target::With(With::Default)).len(),
+                1
+            );
+            assert_eq!(
+                targets_of(&scene, |t| *t == Target::With(With::All)).len(),
+                1
+            );
+            assert!(texts(&scene).iter().any(|t| t == "App 03 · default"));
+            assert_eq!(hit(&scene, 5.0, 5.0), Target::Dismiss);
+        }
+        // Every app: more than fit, so "More" pages on.
+        s.open_with.as_mut().unwrap().all = true;
+        let scene = build(&mut s, 420.0, 300.0, settled());
+        pills_inside(&scene, 420.0, 300.0);
+        let shown = targets_of(&scene, |t| matches!(t, Target::With(With::App(_)))).len();
+        assert!((1..12).contains(&shown), "{shown}");
+        assert_eq!(
+            targets_of(&scene, |t| *t == Target::With(With::More(shown))).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn menu_offers_open_with_for_one_file() {
+        let d = home();
+        let mut s = state(d.path());
+        let i = s
+            .contents(settled())
+            .files
+            .iter()
+            .position(|f| f.name == "todo.txt")
+            .unwrap();
+        s.on_action(Action::PickFile(i), settled());
+        let scene = build(&mut s, W, H, settled());
+        assert!(menus(&scene).contains(&Menu::OpenWith));
     }
 }

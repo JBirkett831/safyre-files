@@ -62,6 +62,9 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
     );
     state.set_install_paths(crate::model::install::Paths::from_env(&home));
     state.apps_source = Some((apps::app_dirs(), apps::Known::default_path()));
+    state.mime = MimeDb::load(&mime_dirs());
+    state.mime_lists = crate::model::openwith::lists(&home);
+    state.user_mimeapps = crate::model::openwith::user_list(&home);
     run_window(state, "Files", Some(trash), None).map(|_| ())
 }
 
@@ -287,6 +290,7 @@ impl App {
             Target::PutIn(i) => self.act(Action::PutIn(i)),
             Target::Carried(i) => self.act(Action::Unpick(i)),
             Target::Menu(m) => self.act(match m {
+                Menu::OpenWith => Action::With(crate::state::With::Start),
                 Menu::Install => Action::Install,
                 Menu::Uninstall | Menu::System => Action::Uninstall,
                 Menu::RemoveDrop => Action::RemoveDrop,
@@ -302,6 +306,7 @@ impl App {
             Target::Dismiss => self.act(Action::Dismiss),
             Target::Control(c) => self.act(Action::Control(c)),
             Target::Reply(r) => self.act(Action::Reply(r)),
+            Target::With(w) => self.act(Action::With(w)),
             Target::Hidden => self.act(Action::ToggleHidden),
             Target::Field | Target::Block | Target::Outside => {}
             Target::Empty => self.act(Action::EmptySpot(self.pointer.0, self.pointer.1)),
