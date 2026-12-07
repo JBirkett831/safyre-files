@@ -56,11 +56,12 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
         } else {
             Kind::File
         };
+        let born = born(&path, &meta);
         entries.push(Entry {
             name,
             path,
             kind,
-            born: born(&meta),
+            born,
         });
     }
     entries.sort_by(|a, b| {
@@ -74,16 +75,19 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
 
 /// When a file arrived: its birth time, or its ctime where the filesystem
 /// keeps no birth time.
-pub fn born(meta: &std::fs::Metadata) -> SystemTime {
+pub fn born(path: &Path, meta: &std::fs::Metadata) -> SystemTime {
     use std::os::unix::fs::MetadataExt;
     let t = meta.created().unwrap_or_else(|_| {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(meta.ctime().max(0) as u64)
     });
-    not_from_setup(t, home_born())
+    match home_born() {
+        Some((home, at)) if path.starts_with(home) => not_from_setup(t, Some(*at)),
+        _ => t,
+    }
 }
 
-/// Things made this soon after Home itself came with the account (Music,
-/// Desktop, … on the first login): they are not new.
+/// Things in Home made this soon after Home itself came with the account
+/// (Music, Desktop, … on the first login): they are not new.
 const SETUP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// `t`, or the epoch (old) if it falls within [`SETUP`] of Home's birth.
@@ -94,13 +98,15 @@ fn not_from_setup(t: SystemTime, home: Option<SystemTime>) -> SystemTime {
     }
 }
 
-/// When `$HOME` was made, read once.
-fn home_born() -> Option<SystemTime> {
-    static HOME: std::sync::OnceLock<Option<SystemTime>> = std::sync::OnceLock::new();
-    *HOME.get_or_init(|| {
-        let home = std::env::var_os("HOME")?;
-        std::fs::metadata(home).ok()?.created().ok()
+/// `$HOME` and when it was made, read once.
+fn home_born() -> Option<&'static (PathBuf, SystemTime)> {
+    static HOME: std::sync::OnceLock<Option<(PathBuf, SystemTime)>> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = PathBuf::from(std::env::var_os("HOME")?);
+        let at = std::fs::metadata(&home).ok()?.created().ok()?;
+        Some((home, at))
     })
+    .as_ref()
 }
 
 /// The first `n` names in `dir` (folders first, then files, ignoring case),

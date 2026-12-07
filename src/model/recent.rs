@@ -50,7 +50,7 @@ struct Disk;
 impl Times for Disk {
     fn born(&self, p: &Path) -> SystemTime {
         std::fs::symlink_metadata(p)
-            .map(|m| super::tree::born(&m))
+            .map(|m| super::tree::born(p, &m))
             .unwrap_or(SystemTime::UNIX_EPOCH)
     }
     fn modified(&self, p: &Path) -> SystemTime {

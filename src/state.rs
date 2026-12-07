@@ -583,7 +583,13 @@ impl State {
 
     fn folder_shown(&self, name: String, path: PathBuf, now: SystemTime) -> Shown {
         let own = std::fs::metadata(&path)
-            .map(|m| glow(crate::model::tree::born(&m), self.seen.get(&path), now))
+            .map(|m| {
+                glow(
+                    crate::model::tree::born(&path, &m),
+                    self.seen.get(&path),
+                    now,
+                )
+            })
             .unwrap_or(0.0);
         let peek = peek_names(&path, self.show_hidden, PEEK);
         Shown {

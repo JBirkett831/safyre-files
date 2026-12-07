@@ -219,7 +219,7 @@ fn parse(id: &str, file: &Path) -> Option<App> {
     }
     let name = keys.get("Name").filter(|n| !n.is_empty())?.clone();
     let born = std::fs::metadata(file)
-        .map(|m| super::tree::born(&m))
+        .map(|m| super::tree::born(file, &m))
         .unwrap_or(SystemTime::UNIX_EPOCH);
     Some(App {
         id: id.to_string(),

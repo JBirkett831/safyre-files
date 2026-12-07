@@ -50,7 +50,7 @@ pub fn folder_glow(dir: &Path, seen: &Seen, now: SystemTime) -> f32 {
             }
             let path = item.path();
             let Ok(meta) = item.metadata() else { continue };
-            best = best.max(glow(super::tree::born(&meta), seen.get(&path), now));
+            best = best.max(glow(super::tree::born(&path, &meta), seen.get(&path), now));
             if best >= 1.0 {
                 return 0.5;
             }
