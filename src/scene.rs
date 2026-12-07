@@ -98,6 +98,8 @@ pub enum Target {
     Block,
     /// The picker's controls.
     Control(Control),
+    /// Show / hide hidden things.
+    Hidden,
 }
 
 /// What can be done with what is carried.
@@ -291,6 +293,38 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
         0.07,
         alpha,
     ));
+
+    // A small "Show hidden" beside the name (Ctrl+H does the same).
+    {
+        let text = if state.show_hidden {
+            "Hide hidden"
+        } else {
+            "Show hidden"
+        };
+        let frame = Oval {
+            cx,
+            cy,
+            rx: frx,
+            ry: fry,
+        };
+        let tw = text_w(text, PEEK_SIZE) + 8.0;
+        let ty = cy - iry * 0.86;
+        let right = cx + text_w(&place_name, TITLE_SIZE).min(irx * 0.9) / 2.0 + 18.0 + tw / 2.0;
+        let spot = [(right, ty), (cx, ty + TITLE_SIZE * 1.3)]
+            .into_iter()
+            .find(|&(x, y)| box_inside(frame, x, y, tw, PEEK_SIZE * 2.0))
+            .or_else(|| {
+                fit(frame, cx, ty + TITLE_SIZE * 1.3, tw, PEEK_SIZE * 2.0).map(|(x, y, _)| (x, y))
+            });
+        if let Some((x, y)) = spot {
+            scene
+                .items
+                .push(label(x, y, text, PEEK_SIZE, 1.0, tw, 0.5, alpha));
+            scene
+                .targets
+                .push((rect(x, y, tw, PEEK_SIZE * 2.0), Target::Hidden));
+        }
+    }
 
     let area = Oval {
         cx,
@@ -771,6 +805,7 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
             Naming::Rename(_) => None,
             Naming::NewDrop(_) => Some("Name the new drop"),
             Naming::AsOneDrop(_) => Some("Name the drop to hold them"),
+            Naming::GoTo => Some("Type a path"),
         };
         if let Some(hint) = hint
             && let Some((_, hy, _)) = fit(frame, x, y - h / 2.0 - UI_SIZE, w, UI_SIZE)
@@ -940,13 +975,15 @@ mod tests {
     use std::fs;
 
     fn state(home: &std::path::Path) -> State {
-        State::new(
+        let mut s = State::new(
             None,
             home.to_path_buf(),
             Seen::default(),
             vec![],
             crate::model::trash::Trash::new(home.join(".local/share/Trash")),
-        )
+        );
+        s.media = home.join("no-media");
+        s
     }
 
     fn home() -> tempfile::TempDir {
@@ -970,7 +1007,8 @@ mod tests {
         let d = home();
         let mut s = state(d.path());
         let scene = build(&mut s, W, H, settled());
-        // Folders: Recent, Applications, Trash, Documents (no Downloads here).
+        // Folders: Recent, Applications, Trash, Computer, Documents (no
+        // Downloads here).
         let drops: Vec<(f32, f32)> = scene
             .items
             .iter()
@@ -979,7 +1017,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(drops.len(), 4);
+        assert_eq!(drops.len(), 5);
         assert_eq!(hit(&scene, drops[2].0, drops[2].1), Target::Folder(2));
         assert_eq!(hit(&scene, 4.0, 4.0), Target::Outside);
     }
@@ -1149,7 +1187,7 @@ mod tests {
         let d = home();
         let mut s = state(d.path());
         let now = SystemTime::now();
-        s.on_action(crate::state::Action::Enter(3), now);
+        s.on_action(crate::state::Action::Enter(4), now);
         let scene = build(&mut s, W, H, now + crate::state::ZOOM_TIME / 3);
         let names: Vec<(f32, f32)> = scene
             .items
@@ -1559,13 +1597,45 @@ mod tests {
             name: name.into(),
             ..Default::default()
         };
-        State::picker(
+        let mut s = State::picker(
             pick,
             home.to_path_buf(),
             Seen::default(),
             crate::model::trash::Trash::new(home.join(".local/share/Trash")),
             crate::model::mime::MimeDb::default(),
-        )
+        );
+        s.media = home.join("no-media");
+        s
+    }
+
+    #[test]
+    fn hidden_things_have_a_visible_toggle() {
+        let d = home();
+        for (w, h) in [(W, H), (420.0, 380.0)] {
+            let mut s = state(d.path());
+            let scene = build(&mut s, w, h, settled());
+            let t = targets_of(&scene, |t| *t == Target::Hidden);
+            assert_eq!(t.len(), 1, "{w}x{h}");
+            let (x, y) = centre(&t[0].0);
+            assert!(inside_frame(w, h, x, y));
+            assert_eq!(hit(&scene, x, y), Target::Hidden);
+            assert!(labels(&scene).contains(&"Show hidden".to_string()));
+            s.show_hidden = true;
+            assert!(labels(&build(&mut s, w, h, settled())).contains(&"Hide hidden".to_string()));
+        }
+        // In the picker too.
+        let mut s = picker(d.path(), Kind::Save, "a");
+        let scene = build(&mut s, W, H, settled());
+        assert_eq!(targets_of(&scene, |t| *t == Target::Hidden).len(), 1);
+    }
+
+    #[test]
+    fn the_path_field_has_a_hint() {
+        let d = home();
+        let mut s = state(d.path());
+        s.on_action(Action::GoTo, settled());
+        let scene = build(&mut s, W, H, settled());
+        assert!(labels(&scene).contains(&"Type a path".to_string()));
     }
 
     fn labels(scene: &Scene) -> Vec<String> {

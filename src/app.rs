@@ -269,6 +269,7 @@ impl App {
             Target::ForAll => self.act(Action::ForAll),
             Target::Dismiss => self.act(Action::Dismiss),
             Target::Control(c) => self.act(Action::Control(c)),
+            Target::Hidden => self.act(Action::ToggleHidden),
             Target::Field | Target::Block | Target::Outside => {}
             Target::Empty => self.act(Action::EmptySpot(self.pointer.0, self.pointer.1)),
         }
@@ -276,7 +277,19 @@ impl App {
 
     fn key(&mut self, event: &winit::event::KeyEvent) {
         let ctrl = self.mods.control_key();
-        if let Some(p) = &self.state.picker {
+        if ctrl
+            && let Key::Character(c) = &event.logical_key
+            && c.eq_ignore_ascii_case("l")
+        {
+            self.act(Action::GoTo);
+            return;
+        }
+        if let Some(p) = self
+            .state
+            .picker
+            .as_ref()
+            .filter(|_| self.state.typing.is_none())
+        {
             // Save: the keyboard is in the name field.
             let save = p.kind() == Kind::Save;
             let asking = p.overwrite.is_some();

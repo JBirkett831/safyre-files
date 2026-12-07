@@ -154,7 +154,12 @@ impl State {
         if apps.is_dir() {
             let mut a = self.folder_shown("Applications".into(), apps, now);
             a.fixed = true;
-            let at = special.iter().take_while(|f| f.fixed).count();
+            // After Recent and Downloads.
+            let downloads = self.home.join("Downloads");
+            let at = special
+                .iter()
+                .position(|f| f.path.as_deref() == Some(&*downloads))
+                .map_or(1, |i| i + 1);
             special.insert(at, a);
         }
         c.folders = special;
@@ -185,6 +190,19 @@ impl State {
     pub(super) fn picker_action(&mut self, a: &Action, now: SystemTime) -> Option<Effect> {
         let kind = self.picker.as_ref()?.kind();
         let multiple = self.picker.as_ref()?.pick.multiple;
+        // A field being typed in (a path) takes the keys.
+        if self.typing.is_some()
+            && matches!(
+                a,
+                Action::Type(_)
+                    | Action::Erase
+                    | Action::Confirm
+                    | Action::Escape
+                    | Action::Dismiss
+            )
+        {
+            return None;
+        }
         // While asking about replacing, only the answer counts.
         if self.picker.as_ref()?.overwrite.is_some() {
             return Some(match a {
@@ -288,6 +306,29 @@ impl State {
             | Action::Erase => Effect::None,
             _ => return None,
         })
+    }
+
+    /// A typed path in the picker: Open chooses a file, Save saves at a
+    /// full path. None: just go there.
+    pub(super) fn picker_go_to(&mut self, path: &Path, now: SystemTime) -> Option<Effect> {
+        let kind = self.picker.as_ref()?.kind();
+        if path.is_dir() {
+            return None;
+        }
+        match kind {
+            Kind::Open if path.exists() => Some(self.finish(vec![path.to_path_buf()], now)),
+            Kind::Save => {
+                let (dir, name) = (path.parent()?, path.file_name()?);
+                if !dir.is_dir() {
+                    return Some(self.say("Nothing there"));
+                }
+                self.go_to_dir(dir, now);
+                self.zoom = None;
+                self.picker.as_mut()?.name = name.to_string_lossy().into_owned();
+                Some(self.accept(now))
+            }
+            _ => None,
+        }
     }
 
     fn on_enter(&mut self, i: usize, now: SystemTime) -> Effect {
@@ -409,7 +450,8 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         let seen = Seen::load(&state_dir.path().join("seen.tsv"));
         let trash = Trash::new(h.join(".local/share/Trash"));
-        let state = State::picker(pick, h.to_path_buf(), seen, trash, MimeDb::default());
+        let mut state = State::picker(pick, h.to_path_buf(), seen, trash, MimeDb::default());
+        state.media = h.join("no-media");
         Fx {
             home,
             _state_dir: state_dir,
@@ -422,7 +464,8 @@ mod tests {
         let state_dir = tempfile::tempdir().unwrap();
         let seen = Seen::load(&state_dir.path().join("seen.tsv"));
         let trash = Trash::new(home.join(".local/share/Trash"));
-        let state = State::picker(pick, home.to_path_buf(), seen, trash, MimeDb::default());
+        let mut state = State::picker(pick, home.to_path_buf(), seen, trash, MimeDb::default());
+        state.media = home.join("no-media");
         Fx {
             home: tempfile::tempdir().unwrap(),
             _state_dir: state_dir,
@@ -537,17 +580,119 @@ mod tests {
     fn home_in_the_picker_has_no_trash_and_real_applications() {
         let mut f = fx(pick(Kind::Open));
         act(&mut f, Action::Up);
-        assert_eq!(names(&mut f, true), ["Recent", "Downloads", "Documents"]);
+        assert_eq!(
+            names(&mut f, true),
+            ["Recent", "Downloads", "Computer", "Documents"]
+        );
         fs::create_dir(f.home.path().join("Applications")).unwrap();
         f.state.cache = None;
         assert_eq!(
             names(&mut f, true),
-            ["Recent", "Downloads", "Applications", "Documents"]
+            [
+                "Recent",
+                "Downloads",
+                "Applications",
+                "Computer",
+                "Documents"
+            ]
         );
         let c = f.state.contents(now()).clone();
         assert_eq!(
             c.folders[2].place,
             Some(Place::Folder(f.home.path().join("Applications")))
+        );
+    }
+
+    #[test]
+    fn drives_and_the_computer_can_be_chosen() {
+        let mut f = fx(pick(Kind::Folder));
+        let media = tempfile::tempdir().unwrap();
+        let media = media.path().to_path_buf();
+        fs::create_dir_all(media.join("USB stick")).unwrap();
+        f.state.media = media.clone();
+        act(&mut f, Action::Up);
+        f.state.cache = None;
+        assert_eq!(
+            names(&mut f, true),
+            ["Recent", "Downloads", "Computer", "USB stick", "Documents"]
+        );
+        let u = idx(&mut f, "USB stick", true);
+        act(&mut f, Action::PickFolder(u));
+        assert_eq!(
+            chosen(act(&mut f, Action::Confirm)),
+            [media.join("USB stick")]
+        );
+        let mut f = fx(pick(Kind::Folder));
+        act(&mut f, Action::Up);
+        go(&mut f, "Computer");
+        assert_eq!(f.state.location.current(), &Place::Folder("/".into()));
+        assert_eq!(chosen(act(&mut f, Action::Confirm)), [PathBuf::from("/")]);
+    }
+
+    fn type_path(f: &mut Fx, path: &str) -> Effect {
+        act(f, Action::GoTo);
+        act(f, Action::Type(path.into()));
+        act(f, Action::Confirm)
+    }
+
+    #[test]
+    fn typed_paths_go_there() {
+        let mut f = fx(pick(Kind::Folder));
+        let tmp = tempfile::tempdir().unwrap();
+        type_path(&mut f, tmp.path().to_str().unwrap());
+        assert_eq!(
+            f.state.location.current(),
+            &Place::Folder(tmp.path().to_path_buf())
+        );
+        assert_eq!(f.state.location.names()[1], "Computer");
+        assert_eq!(
+            chosen(act(&mut f, Action::Confirm)),
+            [tmp.path().to_path_buf()]
+        );
+        // ~ is Home; relative is from here.
+        let mut f = fx(pick(Kind::Folder));
+        type_path(&mut f, "~/Documents");
+        assert_eq!(f.state.location.names(), ["Home", "Documents"]);
+        type_path(&mut f, "School");
+        assert_eq!(f.state.location.names(), ["Home", "Documents", "School"]);
+        type_path(&mut f, "/nonexistent/x");
+        assert_eq!(f.state.message.as_deref(), Some("Nothing there"));
+    }
+
+    #[test]
+    fn typed_paths_in_open_and_save() {
+        // Open: a file is chosen.
+        let mut f = fx(pick(Kind::Open));
+        let notes = f.home.path().join("Documents/notes.txt");
+        assert_eq!(chosen(type_path(&mut f, notes.to_str().unwrap())), [notes]);
+        // Save: a full path saves there (asking first if it exists).
+        let mut p = pick(Kind::Save);
+        p.name = "x.txt".into();
+        let mut f = fx(p);
+        let tmp = tempfile::tempdir().unwrap();
+        let new = tmp.path().join("new name.txt");
+        assert_eq!(chosen(type_path(&mut f, new.to_str().unwrap())), [new]);
+        let mut p = pick(Kind::Save);
+        p.name = "x.txt".into();
+        let mut f = fx(p);
+        let old = f.home.path().join("Documents/notes.txt");
+        type_path(&mut f, old.to_str().unwrap());
+        assert_eq!(
+            f.state.picker.as_ref().unwrap().overwrite.as_ref(),
+            Some(&old)
+        );
+        // While the path field is open, typing goes to it, not the name.
+        let mut p = pick(Kind::Save);
+        p.name = "x.txt".into();
+        let mut f = fx(p);
+        act(&mut f, Action::GoTo);
+        act(&mut f, Action::Type("abc".into()));
+        assert_eq!(f.state.picker.as_ref().unwrap().name, "x.txt");
+        act(&mut f, Action::Escape);
+        assert!(f.state.typing.is_none());
+        assert!(
+            f.state.picker.is_some(),
+            "Esc closes the field, not the picker"
         );
     }
 

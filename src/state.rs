@@ -107,6 +107,8 @@ pub enum Action {
     Escape,
     /// One of the picker's controls.
     Control(Control),
+    /// Open the field to type a path to go to (Ctrl+L).
+    GoTo,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -146,6 +148,8 @@ pub enum Naming {
     NewDrop(PathBuf),
     /// Carried things into a new folder in this one.
     AsOneDrop(PathBuf),
+    /// A path to go to.
+    GoTo,
 }
 
 /// A name being typed.
@@ -202,6 +206,15 @@ enum Dest {
     Trash,
 }
 
+/// Where this user's removable drives are mounted.
+fn media_dir(home: &Path) -> PathBuf {
+    let user = std::env::var_os("USER")
+        .filter(|u| !u.is_empty())
+        .or_else(|| home.file_name().map(|n| n.to_os_string()))
+        .unwrap_or_default();
+    Path::new("/run/media").join(user)
+}
+
 fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -232,6 +245,8 @@ pub struct State {
     pub home: PathBuf,
     pub apps: Vec<App>,
     pub trash: Trash,
+    /// Where removable drives are mounted (`/run/media/$USER`).
+    pub media: PathBuf,
     /// What is carried, in the order it was picked.
     pub selection: Vec<Picked>,
     pub bubble: Option<Bubble>,
@@ -265,6 +280,7 @@ impl State {
             Some(start) => Location::to(&home, &start),
             None => Location::home(),
         };
+        let media = media_dir(&home);
         State {
             location,
             show_hidden: false,
@@ -274,6 +290,7 @@ impl State {
             home,
             apps,
             trash,
+            media,
             selection: Vec::new(),
             bubble: None,
             typing: None,
@@ -369,6 +386,7 @@ impl State {
                 }
                 special.push(self.apps_drop(now));
                 special.push(self.trash_drop());
+                special.append(&mut self.computer_drops());
                 special.append(&mut c.folders);
                 c.folders = special;
                 c
@@ -538,6 +556,27 @@ impl State {
         }
     }
 
+    /// The whole computer (`/`), then each removable drive. They don't
+    /// glow (looking through them could be slow).
+    fn computer_drops(&self) -> Vec<Shown> {
+        let fixed = |name: String, path: PathBuf| Shown {
+            name,
+            glow: 0.0,
+            peek: peek_names(&path, self.show_hidden, PEEK),
+            place: Some(Place::Folder(path.clone())),
+            path: Some(path),
+            app: None,
+            fixed: true,
+        };
+        let mut drops = vec![fixed("Computer".into(), PathBuf::from("/"))];
+        if let Ok(entries) = list_dir(&self.media, false) {
+            for e in entries.into_iter().filter(|e| e.kind == Kind::Folder) {
+                drops.push(fixed(e.name, e.path));
+            }
+        }
+        drops
+    }
+
     fn trash_drop(&self) -> Shown {
         Shown {
             name: "Trash".into(),
@@ -598,6 +637,12 @@ impl State {
 
     /// Whether a folder drop takes things put in it (its "put in" spot).
     pub fn accepts(&self, f: &Shown) -> bool {
+        // Home's own drops that are real folders (Downloads, the Computer,
+        // drives) take things only where we may write.
+        let writable = |p: &Path| rustix::fs::access(p, rustix::fs::Access::WRITE_OK).is_ok();
+        if f.fixed && f.path.as_deref().is_some_and(|p| !writable(p)) {
+            return false;
+        }
         f.place.as_ref().is_some_and(|p| self.dest(p).is_ok())
             && !f
                 .path
@@ -802,6 +847,15 @@ impl State {
                 Effect::Redraw
             }
             Action::Control(_) => Effect::None,
+            Action::GoTo => {
+                self.bubble = None;
+                self.typing = Some(Typing {
+                    what: Naming::GoTo,
+                    text: String::new(),
+                    at: None,
+                });
+                Effect::Redraw
+            }
             Action::Escape => {
                 if self.typing.take().is_some() || self.bubble.take().is_some() {
                     Effect::Redraw
@@ -1072,10 +1126,14 @@ impl State {
         }
     }
 
-    fn confirm(&mut self, _now: SystemTime) -> Effect {
+    fn confirm(&mut self, now: SystemTime) -> Effect {
         let Some(t) = self.typing.clone() else {
             return Effect::None;
         };
+        if t.what == Naming::GoTo {
+            self.typing = None;
+            return self.go_to(&t.text, now);
+        }
         let name = t.text.clone();
         if name.trim().is_empty() || name == "." || name == ".." {
             return self.say("Type a name");
@@ -1084,6 +1142,7 @@ impl State {
             return self.say("Names can't have / in them");
         }
         match t.what {
+            Naming::GoTo => Effect::None,
             Naming::Rename(path) => {
                 let Some(dir) = path.parent() else {
                     return Effect::None;
@@ -1140,6 +1199,50 @@ impl State {
                 self.place(Dest::Folder(dir), Mode::Move, Some(name.into()))
             }
         }
+    }
+
+    /// A typed path: `~` is Home, a relative one starts here.
+    pub fn typed_path(&self, text: &str) -> Option<PathBuf> {
+        let text = text.trim_end_matches('\n');
+        if text.is_empty() {
+            return None;
+        }
+        let p = if text == "~" {
+            self.home.clone()
+        } else if let Some(rest) = text.strip_prefix("~/") {
+            self.home.join(rest)
+        } else if text.starts_with('/') {
+            PathBuf::from(text)
+        } else {
+            self.here()?.join(text)
+        };
+        Some(p)
+    }
+
+    /// Go to a typed path (a file: its folder; the picker may choose it).
+    fn go_to(&mut self, text: &str, now: SystemTime) -> Effect {
+        let Some(path) = self.typed_path(text) else {
+            return self.say("Type a path");
+        };
+        if let Some(e) = self.picker_go_to(&path, now) {
+            return e;
+        }
+        let dir = if path.is_dir() {
+            path
+        } else if path.exists()
+            && let Some(parent) = path.parent()
+        {
+            parent.to_path_buf()
+        } else {
+            return self.say("Nothing there");
+        };
+        self.go_to_dir(&dir, now)
+    }
+
+    fn go_to_dir(&mut self, dir: &Path, now: SystemTime) -> Effect {
+        let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        self.location = Location::to(&self.home, &dir);
+        self.moved(true, now)
     }
 
     /// Put carried things from the Trash back where they came from.
@@ -1247,6 +1350,8 @@ mod tests {
             vec![app("Firefox", "firefox %u")],
             trash,
         );
+        let mut state = state;
+        state.media = home.path().join("no-media");
         Fixture {
             home,
             _state_dir: state_dir,
@@ -1286,7 +1391,7 @@ mod tests {
         // A double-click on a folder must not fall through into a subfolder.
         let mut f = fixture();
         let now = SystemTime::now();
-        f.state.on_action(Action::Enter(4), now);
+        f.state.on_action(Action::Enter(5), now);
         let soon = now + ZOOM_TIME / 4;
         assert_eq!(f.state.on_action(Action::Enter(0), soon), Effect::None);
         assert_eq!(f.state.on_action(Action::Ring(0), soon), Effect::None);
@@ -1304,6 +1409,7 @@ mod tests {
                 "Downloads",
                 "Applications",
                 "Trash",
+                "Computer",
                 "Documents",
                 "Music"
             ]
@@ -1317,14 +1423,14 @@ mod tests {
     fn folder_drop_peeks_inside() {
         let mut f = fixture();
         let c = f.state.contents(SystemTime::now());
-        assert_eq!(c.folders[4].peek, ["School", "notes.txt"]);
+        assert_eq!(c.folders[5].peek, ["School", "notes.txt"]);
     }
 
     #[test]
     fn enter_and_ring_back() {
         let mut f = fixture();
         let now = SystemTime::now();
-        assert_eq!(f.state.on_action(Action::Enter(4), now), Effect::Redraw);
+        assert_eq!(f.state.on_action(Action::Enter(5), now), Effect::Redraw);
         assert_eq!(f.state.location.names(), ["Home", "Documents"]);
         assert!(f.state.zoom.is_some_and(|z| z.inward));
         let c = f.state.contents(now);
@@ -1342,7 +1448,7 @@ mod tests {
         let mut f = fixture();
         let now = SystemTime::now() + Duration::from_secs(1);
         let docs = f.home.path().join("Documents");
-        f.state.on_action(Action::Enter(4), now);
+        f.state.on_action(Action::Enter(5), now);
         assert_eq!(f.state.seen.get(&docs), Some(now));
     }
 
@@ -1467,7 +1573,7 @@ mod tests {
     fn zoom_progress_runs_out() {
         let mut f = fixture();
         let now = SystemTime::now();
-        f.state.on_action(Action::Enter(4), now);
+        f.state.on_action(Action::Enter(5), now);
         assert_eq!(f.state.zoom_progress(now), 0.0);
         assert_eq!(f.state.zoom_progress(now + ZOOM_TIME), 1.0);
         let half = f.state.zoom_progress(now + ZOOM_TIME / 2);
