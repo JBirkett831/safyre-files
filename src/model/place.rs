@@ -9,6 +9,8 @@ pub enum Place {
     Folder(PathBuf),
     Recent,
     Applications,
+    /// One of your own drops inside Applications.
+    AppGroup(String),
     Trash,
 }
 
@@ -18,6 +20,7 @@ impl Place {
             Place::Home => "Home".into(),
             Place::Recent => "Recent".into(),
             Place::Applications => "Applications".into(),
+            Place::AppGroup(name) => name.clone(),
             Place::Trash => "Trash".into(),
             Place::Folder(p) if p.parent().is_none() => "Computer".into(),
             Place::Folder(p) => p

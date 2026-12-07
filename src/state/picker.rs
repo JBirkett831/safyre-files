@@ -352,6 +352,7 @@ impl State {
             name: s.name,
             path,
             app: false,
+            group: false,
         });
         Effect::Redraw
     }

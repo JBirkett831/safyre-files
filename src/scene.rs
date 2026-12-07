@@ -407,9 +407,12 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     },
                     Target::Name(p.index),
                 ));
-                if let Some(Naming::Rename(path)) = state.typing.as_ref().map(|t| &t.what)
-                    && f.path.as_ref() == Some(path)
-                {
+                let renaming = match state.typing.as_ref().map(|t| &t.what) {
+                    Some(Naming::Rename(path)) => f.path.as_ref() == Some(path),
+                    Some(Naming::RenameGroup(g)) => f.place == Some(Place::AppGroup(g.clone())),
+                    _ => false,
+                };
+                if renaming {
                     rename_at = Some((x, top, dw.max(150.0)));
                 }
                 if carrying && state.picker.is_none() && state.accepts(f) {
@@ -806,6 +809,9 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
             Naming::NewDrop(_) => Some("Name the new drop"),
             Naming::AsOneDrop(_) => Some("Name the drop to hold them"),
             Naming::GoTo => Some("Type a path"),
+            Naming::RenameGroup(_) => None,
+            Naming::NewGroup => Some("Name the new drop"),
+            Naming::AsOneGroup => Some("Name the drop to hold them"),
         };
         if let Some(hint) = hint
             && let Some((_, hy, _)) = fit(frame, x, y - h / 2.0 - UI_SIZE, w, UI_SIZE)

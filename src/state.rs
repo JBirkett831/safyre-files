@@ -10,6 +10,8 @@ use crate::{
     model::{
         apps::{App, TERMINAL, exec_command},
         glow::{folder_glow, glow},
+        groups::Groups,
+        install::{Ledger, Paths, Settings},
         ops::{self, Clash, Clashing, Item, Job, Mode},
         place::{Location, Place},
         recent,
@@ -21,7 +23,9 @@ use crate::{
     worker::Report,
 };
 
+mod apps;
 mod picker;
+pub use apps::{AppBusy, Question, Reply};
 pub use picker::{Control, Picking};
 
 /// How long zooming in or out takes.
@@ -54,6 +58,8 @@ pub struct Shown {
     /// Home's special drops (Recent, Downloads, Applications, Trash): they
     /// stay where they are, so can't be picked up.
     pub fixed: bool,
+    /// An installer in Applications that isn't installed: drawn faint.
+    pub dim: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -109,6 +115,8 @@ pub enum Action {
     Control(Control),
     /// Open the field to type a path to go to (Ctrl+L).
     GoTo,
+    /// Remove the carried drops of Applications (apps stay).
+    RemoveDrop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -132,6 +140,8 @@ pub struct Picked {
     pub name: String,
     pub folder: bool,
     pub app: bool,
+    /// One of your own drops in Applications (`path` is its name).
+    pub group: bool,
 }
 
 /// The small bubble opened by clicking an empty spot.
@@ -150,6 +160,12 @@ pub enum Naming {
     AsOneDrop(PathBuf),
     /// A path to go to.
     GoTo,
+    /// A new, empty drop in Applications.
+    NewGroup,
+    /// Carried apps into a new drop in Applications.
+    AsOneGroup,
+    /// One of your drops in Applications.
+    RenameGroup(String),
 }
 
 /// A name being typed.
@@ -204,6 +220,8 @@ pub struct Busy {
 enum Dest {
     Folder(PathBuf),
     Trash,
+    /// Applications itself (None) or one of your drops in it.
+    Apps(Option<String>),
 }
 
 /// Where this user's removable drives are mounted.
@@ -257,6 +275,20 @@ pub struct State {
     pub busy: Option<Busy>,
     /// Picker mode: what the app asked for.
     pub picker: Option<Picking>,
+    /// Your own drops in Applications.
+    pub groups: Groups,
+    /// Where installing puts things, and Safyre's config.
+    pub install_paths: Paths,
+    /// What Safyre installed.
+    pub ledger: Ledger,
+    pub settings: Settings,
+    /// Read the app list again from here after installing (`.desktop`
+    /// folders, and the file of apps seen before). None: never.
+    pub apps_source: Option<(Vec<PathBuf>, PathBuf)>,
+    /// An install or uninstall under way.
+    pub app_busy: Option<AppBusy>,
+    /// A question about installing that must be answered.
+    pub question: Option<Question>,
     cache: Option<Cached>,
     /// What the last frame showed: clicks name items by their place in it.
     drawn: Option<(Place, Contents)>,
@@ -281,7 +313,15 @@ impl State {
             None => Location::home(),
         };
         let media = media_dir(&home);
+        let install_paths = Paths::for_home(&home);
         State {
+            groups: Groups::load(&install_paths.config.join("app-groups.tsv")),
+            ledger: Ledger::load(&install_paths.ledger()),
+            settings: Settings::load(&install_paths.settings()),
+            install_paths,
+            apps_source: None,
+            app_busy: None,
+            question: None,
             location,
             show_hidden: false,
             scroll: 0.0,
@@ -316,7 +356,9 @@ impl State {
             Place::Home => &self.home,
             Place::Folder(p) => p,
             Place::Trash => &self.trash.files(),
-            Place::Recent | Place::Applications => return None,
+            // New installers saved into ~/Applications show up.
+            Place::Applications => &self.install_paths.installers,
+            Place::Recent | Place::AppGroup(_) => return None,
         };
         std::fs::metadata(dir).and_then(|m| m.modified()).ok()
     }
@@ -377,7 +419,11 @@ impl State {
             Place::Home => {
                 let mut c = self.list_folder(&self.home, now);
                 let downloads = self.home.join("Downloads");
-                c.folders.retain(|f| f.path.as_deref() != Some(&*downloads));
+                // The real ~/Applications shows inside Applications.
+                let installers = &self.install_paths.installers;
+                c.folders.retain(|f| {
+                    f.path.as_deref() != Some(&*downloads) && f.path.as_ref() != Some(installers)
+                });
                 let mut special = vec![self.recent_drop(now)];
                 if downloads.is_dir() {
                     let mut d = self.folder_shown("Downloads".into(), downloads, now);
@@ -404,6 +450,7 @@ impl State {
                         path: Some(item.path),
                         app: None,
                         fixed: false,
+                        dim: false,
                     };
                     match item.kind {
                         Kind::Folder => c.folders.push(shown),
@@ -412,23 +459,8 @@ impl State {
                 }
                 c
             }
-            Place::Applications => Contents {
-                files: self
-                    .apps
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| Shown {
-                        name: a.name.clone(),
-                        path: None,
-                        glow: glow(a.born, self.seen.get(&a.file), now),
-                        peek: vec![],
-                        place: None,
-                        app: Some(i),
-                        fixed: false,
-                    })
-                    .collect(),
-                ..Contents::default()
-            },
+            Place::Applications => self.list_apps(None, now),
+            Place::AppGroup(g) => self.list_apps(Some(g), now),
             Place::Trash => {
                 let mut c = Contents::default();
                 for t in self.trash.list() {
@@ -446,6 +478,7 @@ impl State {
                         path: Some(t.path),
                         app: None,
                         fixed: false,
+                        dim: false,
                     };
                     if folder {
                         c.folders.push(shown);
@@ -491,6 +524,7 @@ impl State {
                     place: None,
                     app: None,
                     fixed: false,
+                    dim: false,
                 }),
             }
         }
@@ -510,6 +544,7 @@ impl State {
             path: Some(path),
             app: None,
             fixed: false,
+            dim: false,
         }
     }
 
@@ -531,28 +566,33 @@ impl State {
             place: Some(Place::Recent),
             app: None,
             fixed: true,
+            dim: false,
         }
     }
 
     fn apps_drop(&self, now: SystemTime) -> Shown {
-        let newest = self
-            .apps
+        let c = self.list_apps(None, now);
+        let newest = c
+            .folders
             .iter()
-            .map(|a| glow(a.born, self.seen.get(&a.file), now))
+            .chain(&c.files)
+            .map(|s| s.glow)
             .fold(0.0, f32::max);
         Shown {
             name: "Applications".into(),
             path: None,
             glow: newest * 0.5,
-            peek: self
-                .apps
+            peek: c
+                .folders
                 .iter()
+                .chain(&c.files)
                 .take(PEEK)
-                .map(|a| a.name.clone())
+                .map(|s| s.name.clone())
                 .collect(),
             place: Some(Place::Applications),
             app: None,
             fixed: true,
+            dim: false,
         }
     }
 
@@ -567,6 +607,7 @@ impl State {
             path: Some(path),
             app: None,
             fixed: true,
+            dim: false,
         };
         let mut drops = vec![fixed("Computer".into(), PathBuf::from("/"))];
         if let Ok(entries) = list_dir(&self.media, false) {
@@ -586,6 +627,7 @@ impl State {
             place: Some(Place::Trash),
             app: None,
             fixed: true,
+            dim: false,
         }
     }
 
@@ -631,7 +673,8 @@ impl State {
             Place::Folder(p) => Ok(Dest::Folder(p.clone())),
             Place::Trash => Ok(Dest::Trash),
             Place::Recent => Err("Recent isn't a real folder"),
-            Place::Applications => Err("Only apps live in Applications"),
+            Place::Applications => Ok(Dest::Apps(None)),
+            Place::AppGroup(g) => Ok(Dest::Apps(Some(g.clone()))),
         }
     }
 
@@ -643,7 +686,12 @@ impl State {
         if f.fixed && f.path.as_deref().is_some_and(|p| !writable(p)) {
             return false;
         }
-        f.place.as_ref().is_some_and(|p| self.dest(p).is_ok())
+        let takes = match f.place.as_ref().map(|p| self.dest(p)) {
+            Some(Ok(Dest::Apps(g))) => self.carries_for_apps(g.is_some()),
+            Some(Ok(_)) => true,
+            _ => false,
+        };
+        takes
             && !f
                 .path
                 .as_ref()
@@ -661,12 +709,22 @@ impl State {
 
     /// What picking `s` up would carry.
     fn pick_of(&self, s: &Shown) -> Option<Picked> {
+        if let Some(Place::AppGroup(g)) = &s.place {
+            return Some(Picked {
+                path: PathBuf::from(g),
+                name: g.clone(),
+                folder: true,
+                app: false,
+                group: true,
+            });
+        }
         if let Some(app) = s.app.and_then(|i| self.apps.get(i)) {
             return Some(Picked {
                 path: app.file.clone(),
                 name: app.name.clone(),
                 folder: false,
                 app: true,
+                group: false,
             });
         }
         let path = s.path.clone()?;
@@ -675,6 +733,7 @@ impl State {
             name: s.name.clone(),
             path,
             app: false,
+            group: false,
         })
     }
 
@@ -815,7 +874,7 @@ impl State {
                 let paths: Vec<String> = self
                     .selection
                     .iter()
-                    .filter(|p| !p.app)
+                    .filter(|p| !p.app && !p.group)
                     .map(|p| p.path.to_string_lossy().into_owned())
                     .collect();
                 if paths.is_empty() {
@@ -847,6 +906,7 @@ impl State {
                 Effect::Redraw
             }
             Action::Control(_) => Effect::None,
+            Action::RemoveDrop => self.remove_drops(),
             Action::GoTo => {
                 self.bubble = None;
                 self.typing = Some(Typing {
@@ -881,13 +941,19 @@ impl State {
         let dest = self.dest(self.location.current());
         let choices = if self.selection.is_empty() {
             match dest {
-                Ok(Dest::Folder(_)) => vec![Choice::NewDrop],
+                Ok(Dest::Folder(_) | Dest::Apps(None)) => vec![Choice::NewDrop],
                 _ => return Effect::Redraw,
             }
         } else {
             match dest {
                 Ok(Dest::Folder(_)) => vec![Choice::OneByOne, Choice::AsOneDrop, Choice::CopyHere],
                 Ok(Dest::Trash) => vec![Choice::OneByOne],
+                Ok(Dest::Apps(g)) if !self.carries_for_apps(g.is_some()) => {
+                    return self.say("Only apps live in Applications");
+                }
+                // Your drops in Applications hold apps, not more drops.
+                Ok(Dest::Apps(None)) => vec![Choice::OneByOne, Choice::AsOneDrop],
+                Ok(Dest::Apps(Some(_))) => vec![Choice::OneByOne],
                 Err(why) => return self.say(why),
             }
         };
@@ -904,6 +970,23 @@ impl State {
             Err(why) => return self.say(why),
         };
         match (c, dest) {
+            (Choice::OneByOne, Dest::Apps(g)) => self.place_apps(g, None),
+            (Choice::AsOneDrop, Dest::Apps(None)) => {
+                self.typing = Some(Typing {
+                    what: Naming::AsOneGroup,
+                    text: String::new(),
+                    at: Some((b.x, b.y)),
+                });
+                Effect::Redraw
+            }
+            (Choice::NewDrop, Dest::Apps(None)) => {
+                self.typing = Some(Typing {
+                    what: Naming::NewGroup,
+                    text: String::new(),
+                    at: Some((b.x, b.y)),
+                });
+                Effect::Redraw
+            }
             (Choice::OneByOne, Dest::Trash) => self.place(Dest::Trash, Mode::Trash, None),
             (Choice::OneByOne, d) => self.place(d, Mode::Move, None),
             (Choice::CopyHere, d @ Dest::Folder(_)) => self.place(d, Mode::Copy, None),
@@ -936,14 +1019,20 @@ impl State {
         } else {
             mode
         };
+        if let Dest::Apps(g) = dest {
+            return self.place_apps(g, wrap.map(|w| w.to_string_lossy().into_owned()));
+        }
         if self.busy.is_some() {
             return self.say("One thing at a time: wait for this one to finish");
         }
         if self.selection.is_empty() {
             return self.say("Pick something first");
         }
-        let (apps, things): (Vec<Picked>, Vec<Picked>) =
-            self.selection.iter().cloned().partition(|p| p.app);
+        let (apps, things): (Vec<Picked>, Vec<Picked>) = self
+            .selection
+            .iter()
+            .cloned()
+            .partition(|p| p.app || p.group);
         if things.is_empty() {
             return self.say(APPS_STAY);
         }
@@ -955,7 +1044,7 @@ impl State {
                 Some(name) => d.join(name),
                 None => d.clone(),
             },
-            Dest::Trash => PathBuf::new(),
+            Dest::Trash | Dest::Apps(_) => PathBuf::new(),
         };
         // Things inside another carried folder travel with it.
         let items: Vec<Item> = things
@@ -1096,6 +1185,13 @@ impl State {
         let [p] = self.selection.as_slice() else {
             return Err("Pick one thing in this folder to rename");
         };
+        if p.group {
+            return if *self.location.current() == Place::Applications {
+                Ok(p.clone())
+            } else {
+                Err("Pick one thing in this folder to rename")
+            };
+        }
         if p.app {
             return Err(APPS_STAY);
         }
@@ -1117,8 +1213,16 @@ impl State {
             Ok(p) => {
                 self.bubble = None;
                 self.typing = Some(Typing {
-                    what: Naming::Rename(p.path.clone()),
-                    text: file_name(&p.path),
+                    what: if p.group {
+                        Naming::RenameGroup(p.name.clone())
+                    } else {
+                        Naming::Rename(p.path.clone())
+                    },
+                    text: if p.group {
+                        p.name.clone()
+                    } else {
+                        file_name(&p.path)
+                    },
                     at: None,
                 });
                 Effect::Redraw
@@ -1144,6 +1248,9 @@ impl State {
         }
         match t.what {
             Naming::GoTo => Effect::None,
+            Naming::NewGroup | Naming::AsOneGroup | Naming::RenameGroup(_) => {
+                self.confirm_group(t.what, name)
+            }
             Naming::Rename(path) => {
                 let Some(dir) = path.parent() else {
                     return Effect::None;
@@ -1315,13 +1422,22 @@ mod tests {
     use crate::model::ops::Clash;
     use std::fs;
 
-    struct Fixture {
-        home: tempfile::TempDir,
+    pub(crate) struct Fixture {
+        pub(crate) home: tempfile::TempDir,
         _state_dir: tempfile::TempDir,
-        state: State,
+        pub(crate) state: State,
     }
 
-    fn app(name: &str, exec: &str) -> App {
+    /// The fixture with these apps (sorted by name, as loaded).
+    pub(crate) fn fixture_with_apps(names: &[&str]) -> Fixture {
+        let mut f = fixture();
+        let mut names = names.to_vec();
+        names.sort_by_key(|n| n.to_lowercase());
+        f.state.apps = names.iter().map(|n| app(n, n)).collect();
+        f
+    }
+
+    pub(crate) fn app(name: &str, exec: &str) -> App {
         App {
             id: format!("{name}.desktop"),
             name: name.into(),
@@ -1334,7 +1450,7 @@ mod tests {
         }
     }
 
-    fn fixture() -> Fixture {
+    pub(crate) fn fixture() -> Fixture {
         let home = tempfile::tempdir().unwrap();
         fs::create_dir_all(home.path().join("Documents/School")).unwrap();
         fs::create_dir_all(home.path().join("Downloads")).unwrap();
@@ -1585,7 +1701,11 @@ mod tests {
     // ---- F2: moving things ----
 
     /// Run a job the state handed out, as the worker would.
-    fn finish(f: &mut Fixture, e: Effect, now: SystemTime) -> crate::model::ops::Outcome {
+    pub(crate) fn finish(
+        f: &mut Fixture,
+        e: Effect,
+        now: SystemTime,
+    ) -> crate::model::ops::Outcome {
         let Effect::Run(job) = e else {
             panic!("expected a job, got {e:?}");
         };
@@ -1594,7 +1714,7 @@ mod tests {
         out
     }
 
-    fn file_index(f: &mut Fixture, name: &str) -> usize {
+    pub(crate) fn file_index(f: &mut Fixture, name: &str) -> usize {
         let now = SystemTime::now();
         f.state
             .contents(now)
@@ -1604,7 +1724,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name}"))
     }
 
-    fn folder_index(f: &mut Fixture, name: &str) -> usize {
+    pub(crate) fn folder_index(f: &mut Fixture, name: &str) -> usize {
         let now = SystemTime::now();
         f.state
             .contents(now)
@@ -1614,13 +1734,13 @@ mod tests {
             .unwrap_or_else(|| panic!("no {name}"))
     }
 
-    fn go_into(f: &mut Fixture, name: &str, now: SystemTime) -> SystemTime {
+    pub(crate) fn go_into(f: &mut Fixture, name: &str, now: SystemTime) -> SystemTime {
         let i = folder_index(f, name);
         f.state.on_action(Action::Enter(i), now);
         now + ZOOM_TIME
     }
 
-    fn picked_names(f: &Fixture) -> Vec<&str> {
+    pub(crate) fn picked_names(f: &Fixture) -> Vec<&str> {
         f.state.selection.iter().map(|p| p.name.as_str()).collect()
     }
 
@@ -2361,6 +2481,7 @@ mod tests {
                 name: "Documents".into(),
                 folder: true,
                 app: false,
+                group: false,
             }],
         });
         f.state.on_action(Action::Rename, now);
