@@ -282,7 +282,7 @@ impl App {
             let asking = p.overwrite.is_some();
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => self.act(Action::Escape),
-                Key::Named(NamedKey::Enter) if !asking => self.act(Action::Confirm),
+                Key::Named(NamedKey::Enter) => self.act(Action::Confirm),
                 Key::Named(NamedKey::Backspace) if save && !asking => self.act(Action::Erase),
                 Key::Named(NamedKey::Backspace) if !save => self.act(Action::Up),
                 Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => {

@@ -173,7 +173,8 @@ impl State {
         // While asking about replacing, only the answer counts.
         if self.picker.as_ref()?.overwrite.is_some() {
             return Some(match a {
-                Action::Control(Control::Replace) => {
+                // Enter answers the question: replace.
+                Action::Control(Control::Replace) | Action::Confirm => {
                     let p = self.picker.as_mut()?.overwrite.take()?;
                     self.finish(vec![p], now)
                 }
@@ -586,8 +587,8 @@ mod tests {
             Some(&target)
         );
         // Other clicks and keys don't get past the question.
-        assert_eq!(act(&mut f, Action::Confirm), Effect::None);
         assert_eq!(act(&mut f, Action::Up), Effect::None);
+        assert_eq!(act(&mut f, Action::Type("x".into())), Effect::None);
         // Don't: back to the name.
         act(&mut f, Action::Control(Control::Keep));
         assert!(f.state.picker.as_ref().unwrap().overwrite.is_none());
@@ -597,6 +598,12 @@ mod tests {
         act(&mut f, Action::Confirm);
         assert_eq!(
             chosen(act(&mut f, Action::Control(Control::Replace))),
+            std::slice::from_ref(&target)
+        );
+        // Enter while asking: replace.
+        act(&mut f, Action::Confirm);
+        assert_eq!(
+            chosen(act(&mut f, Action::Confirm)),
             std::slice::from_ref(&target)
         );
         // The file itself is never touched by the picker.
