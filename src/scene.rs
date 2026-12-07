@@ -41,6 +41,8 @@ pub enum Item {
         ry: f32,
         strength: f32,
     },
+    /// Items after this are faded out past this oval's edge (None: not).
+    Clip(Option<Oval>),
     /// Text centred on `x`, its middle at `y`.
     Label {
         x: f32,
@@ -114,6 +116,8 @@ pub struct Scene {
     pub targets: Vec<(Area, Target)>,
     /// True while something moves (zoom): keep drawing frames.
     pub animating: bool,
+    /// Files and folders outside this oval are cut off, so can't be clicked.
+    pub clip: Option<Oval>,
 }
 
 /// The window's oval is shrunk by this, leaving room for meniscus's ring.
@@ -126,8 +130,6 @@ pub const TITLE_SIZE: f32 = 15.0;
 pub const RING_LABEL_SIZE: f32 = 11.0;
 pub const BEAD_R: f32 = 11.0;
 pub const BEAD_LABEL_SIZE: f32 = 10.5;
-/// Shown at the bottom when there's more than fits.
-pub const SCROLL_HINT: &str = "Scroll for more";
 
 /// Roughly how many characters of Inter fit in `w` at `size`.
 pub fn chars_for(w: f32, size: f32) -> usize {
@@ -240,6 +242,12 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
     let (nf, nb) = (contents.folders.len(), contents.files.len());
     let lay = layout(nf, nb, area, scroll);
     state.scroll = scroll.min((lay.content_height - lay.view_height).max(0.0));
+    // A scrolling folder shows its contents through the oval: items going
+    // out are cut off at its edge a bit at a time.
+    if lay.scrolls {
+        scene.clip = Some(area);
+        scene.items.push(Item::Clip(Some(area)));
+    }
     // Zooming scales everything about the content's centre.
     let z = |x: f32, y: f32| {
         (
@@ -330,19 +338,8 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
             }
         }
     }
-    if lay.content_height > lay.view_height
-        && state.scroll < lay.content_height - lay.view_height - 1.0
-    {
-        scene.items.push(label(
-            area.cx,
-            cy + iry * 0.9,
-            SCROLL_HINT,
-            10.0,
-            1.0,
-            irx * 0.5,
-            0.55,
-            alpha,
-        ));
+    if lay.scrolls {
+        scene.items.push(Item::Clip(None));
     }
     if let Some(err) = &contents.error {
         scene
@@ -364,10 +361,12 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
 }
 
 pub fn hit(scene: &Scene, x: f32, y: f32) -> Target {
+    let cut = scene.clip.is_some_and(|o| !o.contains(x, y));
     scene
         .targets
         .iter()
         .rev()
+        .filter(|(_, t)| !(cut && matches!(t, Target::Folder(_) | Target::File(_))))
         .find(|(a, _)| a.contains(x, y))
         .map_or(Target::Empty, |(_, t)| *t)
 }
@@ -470,6 +469,10 @@ mod tests {
         let mut s = state(d.path());
         for (w, h) in [(W, H), (300.0, 300.0), (1600.0, 1000.0)] {
             let scene = build(&mut s, w, h, settled());
+            if scene.clip.is_some() {
+                // Scrolling: contents are cut off at the oval instead.
+                continue;
+            }
             let (rx, ry) = (w / 2.0 * FRAME, h / 2.0 * FRAME);
             let inside = |x: f32, y: f32| {
                 ((x - w / 2.0) / rx).powi(2) + ((y - h / 2.0) / ry).powi(2) <= 1.0001
@@ -486,7 +489,7 @@ mod tests {
                     Item::Bead { x, y, .. } | Item::Label { x, y, .. } => {
                         assert!(inside(*x, *y), "{item:?}")
                     }
-                    Item::Ring { .. } => {}
+                    Item::Ring { .. } | Item::Clip(_) => {}
                 }
             }
         }
@@ -536,21 +539,39 @@ mod tests {
     }
 
     #[test]
-    fn scroll_hint_when_overflowing() {
+    fn big_folder_clips_and_cut_off_parts_dont_click() {
         let d = home();
         let mut s = state(d.path());
-        let hint = |scene: &Scene| {
-            scene
-                .items
-                .iter()
-                .any(|i| matches!(i, Item::Label { text, .. } if text == SCROLL_HINT))
-        };
-        assert!(!hint(&build(&mut s, W, H, settled())));
+        assert!(build(&mut s, W, H, settled()).clip.is_none());
         for i in 0..300 {
             fs::write(d.path().join(format!("f{i}")), "").unwrap();
         }
         s.refresh();
-        assert!(hint(&build(&mut s, W, H, settled())));
+        s.scroll = 137.0;
+        let scene = build(&mut s, W, H, settled());
+        let o = scene.clip.expect("scrolling folder clips");
+        assert!(matches!(scene.items.last(), Some(Item::Clip(None))));
+        // Some file is cut by the edge: the part inside clicks, the part
+        // cut off doesn't.
+        let mut inside = false;
+        let mut cut = false;
+        for (area, target) in &scene.targets {
+            let (Area::Rect { x, y, w, h }, Target::File(_)) = (area, target) else {
+                continue;
+            };
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let (px, py) = (x + w * i as f32 / 8.0, y + h * j as f32 / 8.0);
+                    if o.contains(px, py) {
+                        inside |= hit(&scene, px, py) == *target;
+                    } else {
+                        cut = true;
+                        assert_ne!(hit(&scene, px, py), *target);
+                    }
+                }
+            }
+        }
+        assert!(inside && cut);
     }
 
     #[test]

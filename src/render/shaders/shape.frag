@@ -6,6 +6,7 @@ precision highp float;
 
 in vec2 v_local;
 in vec2 v_uv;
+in vec2 v_pos;            // logical px, origin top left
 out vec4 frag;
 
 uniform int kind;        // 0 drop, 1 bead, 2 ring, 3 text, 4 icon
@@ -17,6 +18,10 @@ uniform float alpha;
 uniform float strength;  // rings: how strong the line is
 uniform float grey;      // text colour
 uniform sampler2D tex;
+uniform vec4 clip;       // centre and radii of an oval to cut off at (rx 0: none)
+
+// Fade over this many px inside the clip oval's edge.
+const float CLIP_FADE = 10.0;
 
 // Signed distance (approximate, px) to the ellipse with half-size r.
 float ell(vec2 p, vec2 r) {
@@ -102,6 +107,10 @@ void main() {
         vec4 t = texture(tex, v_uv);
         float lum = dot(t.rgb, vec3(0.299, 0.587, 0.114));
         c = vec4(vec3(lum), t.a) * 0.9;
+    }
+    if (clip.z > 0.0) {
+        float d = ell(v_pos - clip.xy, clip.zw);
+        c *= 1.0 - smoothstep(-CLIP_FADE, 0.0, d);
     }
     frag = c * alpha;
 }

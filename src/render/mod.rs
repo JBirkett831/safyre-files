@@ -36,6 +36,7 @@ struct Uniforms {
     alpha: Option<glow::UniformLocation>,
     strength: Option<glow::UniformLocation>,
     grey: Option<glow::UniformLocation>,
+    clip: Option<glow::UniformLocation>,
 }
 
 pub struct Renderer {
@@ -105,6 +106,7 @@ impl Renderer {
                 alpha: loc("alpha"),
                 strength: loc("strength"),
                 grey: loc("grey"),
+                clip: loc("clip"),
             };
             gl.use_program(Some(program));
             gl.uniform_1_i32(loc("tex").as_ref(), 0);
@@ -151,9 +153,18 @@ impl Renderer {
             gl.uniform_2_f32(self.u.screen.as_ref(), w, h);
             gl.uniform_1_f32(self.u.px.as_ref(), 1.0 / self.scale);
             gl.uniform_1_f32(self.u.pulse.as_ref(), pulse);
+            gl.uniform_4_f32(self.u.clip.as_ref(), 0.0, 0.0, 0.0, 0.0);
         }
         for item in &scene.items {
             match item {
+                Item::Clip(o) => {
+                    let (cx, cy, rx, ry) =
+                        o.map_or((0.0, 0.0, 0.0, 0.0), |o| (o.cx, o.cy, o.rx, o.ry));
+                    // SAFETY: as above.
+                    unsafe {
+                        self.gl.uniform_4_f32(self.u.clip.as_ref(), cx, cy, rx, ry);
+                    }
+                }
                 Item::Ring {
                     cx,
                     cy,
