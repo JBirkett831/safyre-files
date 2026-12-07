@@ -746,11 +746,7 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
 /// The actions offered for what is carried.
 fn menu(state: &State) -> Vec<Menu> {
     let mut m = Vec::new();
-    let one_here = match state.selection.as_slice() {
-        [p] => !p.app && p.path.parent().is_some() && p.path.parent() == state.here().as_deref(),
-        _ => false,
-    };
-    if one_here {
+    if state.renamable().is_ok() {
         m.push(Menu::Rename);
     }
     let in_trash = |p: &std::path::Path| p.starts_with(state.trash.root());

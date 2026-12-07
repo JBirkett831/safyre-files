@@ -193,6 +193,10 @@ impl Trash {
             let Some(name) = file_name.as_bytes().strip_suffix(b".trashinfo") else {
                 continue;
             };
+            // "." and ".." would be files/ itself or the whole Trash.
+            if matches!(name, b"" | b"." | b"..") {
+                continue;
+            }
             let Some((_, when)) = fs::read(&info).ok().and_then(|b| parse_info(&b)) else {
                 continue;
             };
@@ -473,5 +477,21 @@ mod tests {
             "2000-02-29T00:00:00"
         );
         assert_eq!(parse_date("garbage"), None);
+    }
+
+    #[test]
+    fn purge_ignores_dot_names() {
+        // An info file called "...trashinfo" names the item "..": that is
+        // the Trash itself, and must never be removed.
+        let (d, t) = setup();
+        let f = d.path().join("keep");
+        fs::write(&f, "").unwrap();
+        t.put(&f, SystemTime::now(), &mut none).unwrap();
+        let old = "[Trash Info]\nPath=/x\nDeletionDate=2000-01-01T00:00:00\n";
+        fs::write(t.info_dir().join("...trashinfo"), old).unwrap();
+        fs::write(t.info_dir().join("..trashinfo"), old).unwrap();
+        t.purge(SystemTime::now());
+        assert!(t.files().join("keep").exists());
+        assert!(t.info_dir().join("keep.trashinfo").exists());
     }
 }

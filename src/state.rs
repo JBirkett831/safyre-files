@@ -821,6 +821,12 @@ impl State {
     /// Place everything carried (but apps) into `dest`; `wrap` names a new
     /// folder there to hold it all.
     fn place(&mut self, dest: Dest, mode: Mode, wrap: Option<OsString>) -> Effect {
+        // Whatever is placed in the Trash is thrown away.
+        let mode = if dest == Dest::Trash {
+            Mode::Trash
+        } else {
+            mode
+        };
         if self.busy.is_some() {
             return self.say("One thing at a time: wait for this one to finish");
         }
@@ -952,7 +958,7 @@ impl State {
     }
 
     /// The one thing carried, when it is right here and can be renamed.
-    fn renamable(&self) -> Result<Picked, &'static str> {
+    pub fn renamable(&self) -> Result<Picked, &'static str> {
         let [p] = self.selection.as_slice() else {
             return Err("Pick one thing in this folder to rename");
         };
@@ -1983,5 +1989,35 @@ mod tests {
             f.state.on_action(Action::Choose(Choice::CopyHere), now),
             Effect::None
         );
+    }
+
+    #[test]
+    fn put_in_on_trash_drop_throws_away() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let i = folder_index(&mut f, "Trash");
+        let e = f.state.on_action(Action::PutIn(i), now);
+        let Effect::Run(job) = &e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(job.mode, Mode::Trash);
+        finish(&mut f, e, now);
+        assert!(!f.home.path().join("todo.txt").exists());
+        assert_eq!(f.state.trash.list()[0].name, "todo.txt");
+    }
+
+    #[test]
+    fn rename_refused_inside_a_trashed_folder() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let i = folder_index(&mut f, "Documents");
+        f.state.on_action(Action::PickFolder(i), now);
+        let e = f.state.on_action(Action::TrashIt, now);
+        finish(&mut f, e, now);
+        let now = go_into(&mut f, "Trash", now);
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::PickFile(0), now);
+        assert_eq!(f.state.renamable(), Err(TRASH_FIXED));
     }
 }

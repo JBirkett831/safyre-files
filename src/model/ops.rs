@@ -347,6 +347,9 @@ pub fn check(job: &Job) -> Result<(), String> {
         let name = shown(item.src.file_name().unwrap_or_default());
         match job.mode {
             Mode::Move | Mode::Copy => {
+                if !item.dir.is_absolute() {
+                    return Err(format!("Nowhere to put {name}"));
+                }
                 // The folder the item lands in, or (for a drop still to be
                 // made) the folder that will hold it.
                 let mut dir = item.dir.as_path();
@@ -995,5 +998,15 @@ pub(crate) mod tests {
         assert!(out.error.is_some());
         assert!(at.exists());
         assert!(w.trash.info_dir().join("a.trashinfo").exists());
+    }
+
+    #[test]
+    fn relative_target_refused() {
+        let w = Place::new();
+        let a = w.file("from/a", "a");
+        let job = w.job(Mode::Move, vec![Item::new(a.clone(), PathBuf::new())]);
+        assert!(check(&job).is_err());
+        assert!(go(&job).error.is_some());
+        assert!(a.exists());
     }
 }
