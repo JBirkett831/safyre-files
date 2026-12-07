@@ -36,9 +36,11 @@ Applications shows every app; you can group apps into your own drops
 (AppImage, `.flatpakref`, `.rpm`) and choose Install: AppImages are copied
 to `~/.local/share/safyre-files/appimages` with a `.desktop` entry (read
 out with `unsquashfs`, never run); Flatpaks go in with `flatpak install
---user`; RPMs with `pkexec dnf install` (needs a polkit agent). What
+--user`; RPMs with `pkexec dnf install` (needs a polkit agent), only
+when dnf's dry run shows nothing else removed or replaced. What
 Safyre installed is written down in `~/.config/safyre-files/installed.tsv`;
-Uninstall is offered only for those, and for your own Flatpaks. Installers
+Uninstall is offered only for those (an RPM: still from the same install,
+nothing needing it, removed with `rpm -e`), and for your own Flatpaks. Installers
 saved into `~/Applications` show as faint beads.
 
 `data/browsers/` holds browser policies (Firefox, Vivaldi) that make them

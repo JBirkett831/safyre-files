@@ -1426,8 +1426,11 @@ mod tests {
         assert_eq!(spots(&build(&mut s, W, H, settled())), 0);
         s.on_action(Action::PickFile(0), settled());
         let scene = build(&mut s, W, H, settled());
-        // Trash and Documents take things; Recent and Applications don't.
-        assert_eq!(spots(&scene), 2);
+        // Trash and Documents take things; Recent and Applications don't;
+        // the Computer (/) only where we may write there (root, in the
+        // package build).
+        let root_writable = rustix::fs::access("/", rustix::fs::Access::WRITE_OK).is_ok();
+        assert_eq!(spots(&scene), 2 + usize::from(root_writable));
         let docs = folder_named(&mut s, "Documents");
         let put = targets_of(&scene, |t| *t == Target::PutIn(docs));
         let (x, y) = centre(&put[0].0);
