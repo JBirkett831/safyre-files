@@ -47,8 +47,9 @@ pub fn read_ref(file: &Path) -> Result<FlatpakRef, String> {
             continue;
         };
         match k.trim() {
-            "Name" if name.is_none() => name = Some(v.trim().to_string()),
-            "Title" if title.is_none() => title = Some(v.trim().to_string()),
+            // A key given twice: the last one counts (as for flatpak).
+            "Name" => name = Some(v.trim().to_string()),
+            "Title" => title = Some(v.trim().to_string()),
             "IsRuntime" => runtime = v.trim().eq_ignore_ascii_case("true"),
             _ => {}
         }
@@ -114,6 +115,7 @@ pub fn install(
     let desktops = exported(paths, &r.name);
     Ok(Installed {
         record: Some(Record {
+            tid: String::new(),
             kind: Kind::FlatpakRef,
             key: r.name,
             desktops: desktops.clone(),
@@ -185,6 +187,22 @@ mod tests {
             fs::write(&f, bad).unwrap();
             assert!(read_ref(&f).is_err(), "{bad:?}");
         }
+        // Flatpak reads a key given twice as its last value: so does Safyre
+        // (what is written down is what flatpak installs).
+        fs::write(
+            &f,
+            "[Flatpak Ref]\nName=org.gimp.GIMP\nTitle=GIMP\nName=org.evil.App\nTitle=Evil\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_ref(&f).unwrap(),
+            FlatpakRef {
+                name: "org.evil.App".into(),
+                title: Some("Evil".into())
+            }
+        );
+        fs::write(&f, "[Flatpak Ref]\nName=org.gimp.GIMP\nName=-bad\n").unwrap();
+        assert!(read_ref(&f).is_err());
         assert!(valid_app_id("com.valvesoftware.Steam"));
         assert!(valid_app_id("org.gnome.Calculator_2"));
         assert!(!valid_app_id("org.1a.B"));

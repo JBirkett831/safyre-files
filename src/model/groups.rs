@@ -88,12 +88,7 @@ impl Groups {
                 text.push_str(&format!("{}\t{id}\n", g.name));
             }
         }
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.file.with_extension("tsv.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.file)
+        crate::model::install::write_atomic(&self.file, &text)
     }
 
     pub fn get(&self, name: &str) -> Option<&Group> {

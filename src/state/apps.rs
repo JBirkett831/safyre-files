@@ -622,6 +622,7 @@ mod tests {
         let mut f = apps_fixture();
         let tool = f.home.path().join("Applications/Tool-1.AppImage");
         f.state.ledger.add(Record {
+            tid: String::new(),
             kind: crate::model::install::Kind::AppImage,
             key: "tool-1".into(),
             desktops: vec!["safyre-appimage-tool-1.desktop".into()],
@@ -928,6 +929,7 @@ mod tests {
     fn installed(id: &str, from: &std::path::Path) -> crate::model::install::Installed {
         crate::model::install::Installed {
             record: Some(Record {
+                tid: String::new(),
                 kind: Installer::AppImage,
                 key: "krita".into(),
                 desktops: vec![id.into()],
@@ -1028,6 +1030,7 @@ mod tests {
     fn uninstall_asks_first() {
         let mut f = fixture_with_apps(&["tree", "Firefox"]);
         let record = Record {
+            tid: "1765100000".into(),
             kind: Installer::Rpm,
             key: "tree".into(),
             desktops: vec!["tree.desktop".into()],
@@ -1131,6 +1134,7 @@ mod tests {
         // Another window installs something and makes a drop meanwhile.
         let mut other = crate::model::install::Ledger::load(&paths.ledger());
         other.add(Record {
+            tid: "1765100000".into(),
             kind: Installer::Rpm,
             key: "tree".into(),
             desktops: vec!["tree.desktop".into()],

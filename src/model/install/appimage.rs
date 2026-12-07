@@ -1,13 +1,15 @@
 //! AppImages: copied into Safyre's folder under a name Safyre makes up,
 //! made executable, and given a `.desktop` entry and icon.
 //!
-//! An AppImage is untrusted. Installing never runs the app: its icon and
-//! `.desktop` file are read out of the copy with `unsquashfs` (which only
-//! reads it). Only if that fails is the copy's own `--appimage-extract`
-//! used, in a fresh folder, with a timeout. Only the top-level `.desktop`,
-//! `.DirIcon` and icon files are taken out; links are followed only inside
-//! what was taken out. The entry Safyre writes keeps just the name, comment
-//! and categories (cleaned) and points at the copy.
+//! An AppImage is untrusted, and installing never runs anything in it. It
+//! must carry the AppImage magic and a squashfs where its ELF header says;
+//! its icon and `.desktop` file are read out of the copy with `unsquashfs`
+//! (which only reads it): first a listing, then only single regular files
+//! of known small size (a top-level `.desktop`, `.DirIcon` or icon), links
+//! followed within the listing, at most a few MiB in all. If unsquashfs
+//! can't read it, it is installed anyway with its file name and a generic
+//! icon. The entry Safyre writes keeps just the name, comment and
+//! categories (cleaned) and points at the copy.
 
 use std::{
     io::{Read, Write},
@@ -21,6 +23,10 @@ use super::{Installed, Kind, Paths, Record, Runner, run::Cmd};
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DESKTOP: u64 = 64 * 1024;
 const MAX_ICON: u64 = 2 * 1024 * 1024;
+/// Taken out of one AppImage at most.
+const MAX_TAKEN: u64 = 4 * 1024 * 1024;
+/// The icon when the AppImage has none Safyre could use.
+const GENERIC_ICON: &str = "application-x-executable";
 
 /// A name Safyre made: `[a-z0-9-]`, not starting with `-`.
 pub fn valid_slug(s: &str) -> bool {
@@ -57,7 +63,8 @@ pub fn squashfs_offset(file: &Path) -> std::io::Result<u64> {
     let mut h = [0u8; 64];
     let mut f = std::fs::File::open(file)?;
     f.read_exact(&mut h).map_err(|_| bad())?;
-    if &h[..4] != b"\x7fELF" {
+    // ELF, with the type 2 AppImage magic in its padding.
+    if &h[..4] != b"\x7fELF" || &h[8..11] != b"AI\x02" {
         return Err(bad());
     }
     let le = match h[5] {
@@ -102,6 +109,14 @@ pub fn squashfs_offset(file: &Path) -> std::io::Result<u64> {
     if end >= f.metadata()?.len() {
         return Err(bad());
     }
+    // And a squashfs right there.
+    use std::io::Seek;
+    let mut magic = [0u8; 4];
+    f.seek(std::io::SeekFrom::Start(end))?;
+    f.read_exact(&mut magic).map_err(|_| bad())?;
+    if &magic != b"hsqs" {
+        return Err(bad());
+    }
     Ok(end)
 }
 
@@ -139,98 +154,154 @@ fn inside(rel: &Path) -> Option<PathBuf> {
     (!out.as_os_str().is_empty()).then_some(out)
 }
 
-/// Taking files out of the copy.
+/// What the listing says a path is.
+#[derive(Debug, Clone, PartialEq)]
+enum Node {
+    File(u64),
+    Link(String),
+    Other,
+}
+
+/// One line of `unsquashfs -lln`: `perms uid/gid size date time path[ -> target]`.
+fn parse_listing_line(line: &str) -> Option<(PathBuf, Node)> {
+    let mut rest = line;
+    let mut fields = Vec::new();
+    for _ in 0..5 {
+        rest = rest.trim_start();
+        let end = rest.find(char::is_whitespace)?;
+        fields.push(&rest[..end]);
+        rest = &rest[end..];
+    }
+    let path = rest.trim_start().strip_prefix("squashfs-root/")?;
+    let kind = fields[0].chars().next()?;
+    let (path, node) = match kind {
+        '-' => (path, Node::File(fields[2].parse().ok()?)),
+        'l' => {
+            let (p, t) = path.split_once(" -> ")?;
+            (p, Node::Link(t.to_string()))
+        }
+        _ => (path, Node::Other),
+    };
+    Some((PathBuf::from(path), node))
+}
+
+/// Whether a path may be handed to unsquashfs to take out: no option, no
+/// pattern characters.
+fn plain(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('-')
+        && !rel.chars().any(|c| c.is_control() || "*?[]\\".contains(c))
+}
+
+/// Taking single files out of the copy.
 struct Extract<'a> {
     runner: &'a dyn Runner,
     copy: PathBuf,
     offset: u64,
     tmp: PathBuf,
-    /// Using the AppImage's own `--appimage-extract`.
-    fallback: bool,
+    listed: std::collections::HashMap<PathBuf, Node>,
+    /// The listing can't be trusted (unreadable, or a path named twice).
+    broken: bool,
+    /// Bytes that may still be taken out.
+    budget: u64,
 }
 
 impl Extract<'_> {
     fn root(&self) -> PathBuf {
-        if self.fallback {
-            self.tmp.join("squashfs-root")
-        } else {
-            self.tmp.join("root")
-        }
+        self.tmp.join("root")
     }
 
-    fn pull(&mut self, patterns: &[&str]) {
-        // Names from inside the AppImage never become options.
-        let patterns: Vec<&str> = patterns
-            .iter()
-            .copied()
-            .filter(|p| !p.starts_with('-'))
-            .collect();
-        if patterns.is_empty() {
-            return;
-        }
-        let patterns = &patterns[..];
-        if !self.fallback {
-            let mut args: Vec<std::ffi::OsString> = vec![
-                "-f".into(),
-                "-n".into(),
-                "-no-xattrs".into(),
-                "-d".into(),
-                self.root().into(),
-                "-o".into(),
-                self.offset.to_string().into(),
-                self.copy.clone().into(),
-            ];
-            args.extend(patterns.iter().map(Into::into));
-            let ran = self.runner.run(
+    fn unsquashfs(&self, first: &[&str], patterns: &[&str]) -> Option<super::Finished> {
+        let mut args: Vec<std::ffi::OsString> = first.iter().map(Into::into).collect();
+        args.extend([
+            "-o".into(),
+            self.offset.to_string().into(),
+            self.copy.clone().into(),
+        ]);
+        args.extend(patterns.iter().map(Into::into));
+        self.runner
+            .run(
                 &Cmd::new("unsquashfs", args).timeout(EXTRACT_TIMEOUT),
                 &mut |_| {},
-            );
-            // 2: something small went wrong (e.g. permissions); it went on.
-            if ran.is_ok_and(|f| matches!(f.code, Some(0 | 2)) && !f.timed_out)
-                && self.root().is_dir()
-            {
+            )
+            .ok()
+            .filter(|f| !f.timed_out)
+    }
+
+    /// List what matches `patterns` (patterns are Safyre's own or plain
+    /// paths from an earlier listing).
+    fn list(&mut self, patterns: &[&str]) {
+        if self.broken || patterns.iter().any(|p| p.starts_with('-')) {
+            return;
+        }
+        let Some(done) = self.unsquashfs(&["-lln"], patterns).filter(|d| d.ok()) else {
+            self.broken = true;
+            return;
+        };
+        let mut seen = std::collections::HashSet::new();
+        for line in done.stdout.lines() {
+            let Some((path, node)) = parse_listing_line(line) else {
+                continue;
+            };
+            // A name with a newline in it could forge a line.
+            if !seen.insert(path.clone()) {
+                self.broken = true;
                 return;
             }
-            self.fallback = true;
-            let _ = std::fs::remove_dir_all(self.tmp.join("root"));
-        }
-        for p in patterns {
-            let _ = self.runner.run(
-                &Cmd::new(&self.copy, ["--appimage-extract", p])
-                    .cwd(&self.tmp)
-                    .timeout(EXTRACT_TIMEOUT),
-                &mut |_| {},
-            );
+            self.listed.insert(path, node);
         }
     }
 
-    /// A regular file at `rel` inside what was taken out, following links
-    /// only within it.
-    fn file(&mut self, rel: &str) -> Option<PathBuf> {
+    /// The regular file `rel` leads to (following links within the
+    /// listing), with its size.
+    fn resolve(&mut self, rel: &str) -> Option<(String, u64)> {
         let mut rel = inside(Path::new(rel))?;
         for _ in 0..5 {
-            let root = self.root();
-            let p = root.join(&rel);
-            match std::fs::symlink_metadata(&p) {
-                Ok(m) if m.file_type().is_symlink() => {
-                    let target = std::fs::read_link(&p).ok()?;
+            let s = rel.to_str().filter(|s| plain(s))?.to_string();
+            if !self.listed.contains_key(&rel) {
+                self.list(&[&s]);
+            }
+            match self.listed.get(&rel)?.clone() {
+                Node::File(size) => return Some((s, size)),
+                Node::Link(target) => {
                     let parent = rel.parent().unwrap_or(Path::new(""));
                     rel = inside(&parent.join(target))?;
-                    if std::fs::symlink_metadata(root.join(&rel)).is_err() {
-                        let s = rel.to_str()?.to_string();
-                        self.pull(&[&s]);
-                    }
                 }
-                Ok(m) if m.is_file() => {
-                    // No link in the folders on the way may lead out.
-                    let real = std::fs::canonicalize(&p).ok()?;
-                    let root = std::fs::canonicalize(self.root()).ok()?;
-                    return real.starts_with(root).then_some(real);
-                }
-                _ => return None,
+                Node::Other => return None,
             }
         }
         None
+    }
+
+    /// Take out the one regular file `rel` leads to, if it is at most
+    /// `max` bytes; its path on disk.
+    fn take(&mut self, rel: &str, max: u64) -> Option<PathBuf> {
+        if self.broken {
+            return None;
+        }
+        let (rel, size) = self.resolve(rel)?;
+        if size > max || size > self.budget || self.broken {
+            return None;
+        }
+        self.budget -= size;
+        let root = self.root();
+        let done = self.unsquashfs(
+            &["-f", "-n", "-no-xattrs", "-d", &root.to_string_lossy()],
+            &[&rel],
+        )?;
+        // 2: something small went wrong (e.g. permissions); it went on.
+        if !matches!(done.code, Some(0 | 2)) {
+            return None;
+        }
+        let p = root.join(&rel);
+        let m = std::fs::symlink_metadata(&p).ok()?;
+        if !m.is_file() || m.len() > max {
+            return None;
+        }
+        // No link in the folders on the way may lead out.
+        let real = std::fs::canonicalize(&p).ok()?;
+        let root = std::fs::canonicalize(&root).ok()?;
+        real.starts_with(root).then_some(real)
     }
 }
 
@@ -341,7 +412,7 @@ pub fn install(
     if !exec_safe(&paths.appimages) {
         return Err("Can't install AppImages in a home folder with that name".into());
     }
-    squashfs_offset(file).map_err(|_| "That isn't an AppImage".to_string())?;
+    squashfs_offset(file).map_err(|_| "Not an AppImage".to_string())?;
     let stem = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -361,10 +432,13 @@ pub fn install(
         std::fs::create_dir_all(d).map_err(|e| failed("make a folder for it", e))?;
     }
     let target = appimage_file(paths, &slug);
-    let partial = paths.appimages.join(format!(".{slug}.partial"));
-    let _ = std::fs::remove_file(&partial);
+    // Its own name (another window may be installing too), and never over
+    // a copy that appeared meanwhile.
+    let partial = paths
+        .appimages
+        .join(format!(".{slug}.{}.partial", super::unique()));
     copy_exec(file, &partial, &mut |f| progress(f * 0.7))
-        .and_then(|()| std::fs::rename(&partial, &target))
+        .and_then(|()| crate::model::ops::rename_noreplace(&partial, &target))
         .map_err(|e| {
             let _ = std::fs::remove_file(&partial);
             failed("copy it", e)
@@ -385,40 +459,43 @@ fn finish(
     paths: &Paths,
     runner: &dyn Runner,
 ) -> Result<Installed, String> {
-    let offset = squashfs_offset(copy).map_err(|_| "That isn't an AppImage".to_string())?;
-    let tmp = paths.appimages.join(format!(".extract-{slug}"));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let offset = squashfs_offset(copy).map_err(|_| "Not an AppImage".to_string())?;
+    let tmp = paths
+        .appimages
+        .join(format!(".extract-{slug}-{}", super::unique()));
     std::fs::create_dir(&tmp).map_err(|e| format!("Couldn't look inside it: {e}"))?;
     let mut x = Extract {
         runner,
         copy: copy.to_path_buf(),
         offset,
         tmp: tmp.clone(),
-        fallback: false,
+        listed: Default::default(),
+        broken: false,
+        budget: MAX_TAKEN,
     };
-    x.pull(&["*.desktop", ".DirIcon"]);
-    let mut desktops: Vec<String> = std::fs::read_dir(x.root())
-        .map(|r| {
-            r.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.ends_with(".desktop"))
-                .collect()
-        })
-        .unwrap_or_default();
+    x.list(&["*.desktop", ".DirIcon"]);
+    let mut desktops: Vec<String> = x
+        .listed
+        .keys()
+        .filter(|p| p.components().count() == 1)
+        .filter_map(|p| p.to_str())
+        .filter(|n| n.ends_with(".desktop"))
+        .map(String::from)
+        .collect();
     desktops.sort();
     let entry = desktops
         .iter()
-        .find_map(|d| x.file(d).and_then(|p| read_entry(&p)))
+        .find_map(|d| x.take(d, MAX_DESKTOP).and_then(|p| read_entry(&p)))
         .unwrap_or_default();
     let icon_name = clean(&entry.icon, 100);
-    let mut icon = x.file(".DirIcon").filter(|p| icon_ext(p).is_some());
+    let mut icon = x
+        .take(".DirIcon", MAX_ICON)
+        .filter(|p| icon_ext(p).is_some());
     if icon.is_none() && !icon_name.is_empty() && !icon_name.contains('/') {
         for ext in ["png", "svg"] {
-            let rel = format!("{icon_name}.{ext}");
-            if x.file(&rel).is_none() {
-                x.pull(&[&rel]);
-            }
-            icon = x.file(&rel).filter(|p| icon_ext(p).is_some());
+            icon = x
+                .take(&format!("{icon_name}.{ext}"), MAX_ICON)
+                .filter(|p| icon_ext(p).is_some());
             if icon.is_some() {
                 break;
             }
@@ -462,8 +539,9 @@ fn finish(
     if !cats.is_empty() {
         text.push_str(&format!("Categories={cats}\n"));
     }
-    if let Some(i) = &icon_to {
-        text.push_str(&format!("Icon={}\n", i.to_string_lossy()));
+    match &icon_to {
+        Some(i) => text.push_str(&format!("Icon={}\n", i.to_string_lossy())),
+        None => text.push_str(&format!("Icon={GENERIC_ICON}\n")),
     }
     text.push_str("X-Safyre-Installed=AppImage\n");
     let desktop = desktop_file(paths, slug);
@@ -482,6 +560,7 @@ fn finish(
         })?;
     Ok(Installed {
         record: Some(Record {
+            tid: String::new(),
             kind: Kind::AppImage,
             key: slug.to_string(),
             desktops: vec![id.clone()],
@@ -518,16 +597,22 @@ mod tests {
     use super::*;
     use std::fs;
 
-    /// The smallest ELF64 header whose section headers end at `end`.
+    /// The smallest AppImage-looking file: an ELF64 header with the
+    /// AppImage magic, whose section headers end at `end`, where "hsqs"
+    /// starts.
     pub(crate) fn fake_elf(end: u64, total: usize) -> Vec<u8> {
         let mut h = vec![0u8; total.max(64)];
         h[..4].copy_from_slice(b"\x7fELF");
         h[4] = 2;
         h[5] = 1;
+        h[8..11].copy_from_slice(b"AI\x02");
         let shoff = end - 64 * 2;
         h[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
         h[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes());
         h[0x3C..0x3E].copy_from_slice(&2u16.to_le_bytes());
+        if (end as usize) + 4 <= h.len() {
+            h[end as usize..end as usize + 4].copy_from_slice(b"hsqs");
+        }
         h
     }
 
@@ -541,6 +626,15 @@ mod tests {
         assert_eq!(squashfs_offset(&f).unwrap(), 1000);
         fs::write(&f, fake_elf(1000, 1000)).unwrap();
         assert!(squashfs_offset(&f).is_err(), "nothing after the runtime");
+        // Not an AppImage: no AppImage magic, or no squashfs where it says.
+        let mut no_ai = fake_elf(1000, 2000);
+        no_ai[8..11].copy_from_slice(b"\0\0\0");
+        fs::write(&f, no_ai).unwrap();
+        assert!(squashfs_offset(&f).is_err());
+        let mut no_sq = fake_elf(1000, 2000);
+        no_sq[1000..1004].copy_from_slice(b"\0\0\0\0");
+        fs::write(&f, no_sq).unwrap();
+        assert!(squashfs_offset(&f).is_err());
         fs::write(&f, b"#!/bin/sh\necho hi\n").unwrap();
         assert!(squashfs_offset(&f).is_err());
         fs::write(&f, b"").unwrap();
@@ -558,27 +652,83 @@ mod tests {
         assert!(!valid_slug(""));
     }
 
-    /// A fake unsquashfs that "extracts" `files` (name, bytes or a link).
-    fn extracts(
-        runner: &FakeRunner,
-        files: Vec<(&'static str, Result<&'static [u8], &'static str>)>,
-    ) {
-        runner.on_do("unsquashfs", 0, "", move |cmd| {
+    #[derive(Clone)]
+    enum Node {
+        File(&'static [u8]),
+        /// A file this big (never written: it must not be taken out).
+        Big(u64),
+        Link(&'static str),
+        Dir,
+    }
+
+    /// A fake unsquashfs over `nodes`: `-lln` lists them all; extracting
+    /// writes the named paths (a folder: with a file inside, as the real
+    /// one takes the whole subtree).
+    fn squash(runner: &FakeRunner, nodes: Vec<(&'static str, Node)>) {
+        let mut list =
+            String::from("drwxr-xr-x 0/0                 3 2026-12-07 06:31 squashfs-root\n");
+        for (name, n) in &nodes {
+            let (kind, size, tail) = match n {
+                Node::File(b) => ('-', b.len() as u64, String::new()),
+                Node::Big(n) => ('-', *n, String::new()),
+                Node::Link(t) => ('l', t.len() as u64, format!(" -> {t}")),
+                Node::Dir => ('d', 3, String::new()),
+            };
+            list.push_str(&format!(
+                "{kind}rwxr-xr-x 0/0      {size:>12} 2026-12-07 06:31 squashfs-root/{name}{tail}\n"
+            ));
+        }
+        runner.on("unsquashfs -lln", 0, &list);
+        runner.on_do("unsquashfs -f", 0, "", move |cmd| {
             let i = cmd.args.iter().position(|a| a == "-d").unwrap();
             let root = PathBuf::from(&cmd.args[i + 1]);
             fs::create_dir_all(&root).unwrap();
-            for (name, what) in &files {
-                let p = root.join(name);
-                if fs::symlink_metadata(&p).is_ok() {
-                    continue;
-                }
-                fs::create_dir_all(p.parent().unwrap()).unwrap();
-                match what {
-                    Ok(bytes) => fs::write(&p, bytes).unwrap(),
-                    Err(target) => std::os::unix::fs::symlink(target, &p).unwrap(),
+            let after = cmd
+                .args
+                .iter()
+                .position(|a| a.to_string_lossy().ends_with(".AppImage"))
+                .unwrap();
+            for want in &cmd.args[after + 1..] {
+                for (name, n) in &nodes {
+                    if std::ffi::OsStr::new(name) != want {
+                        continue;
+                    }
+                    let p = root.join(name);
+                    fs::create_dir_all(p.parent().unwrap()).unwrap();
+                    match n {
+                        Node::File(b) => fs::write(&p, b).unwrap(),
+                        Node::Big(_) => fs::write(&p, b"BIG").unwrap(),
+                        Node::Link(t) => std::os::unix::fs::symlink(t, &p).unwrap(),
+                        Node::Dir => {
+                            fs::create_dir_all(&p).unwrap();
+                            fs::write(p.join("inside"), "x").unwrap();
+                        }
+                    }
                 }
             }
         });
+    }
+
+    /// The paths each extraction asked for.
+    fn extracted(runner: &FakeRunner) -> Vec<Vec<String>> {
+        runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.args.first().is_some_and(|a| a == "-f"))
+            .map(|c| {
+                let after = c
+                    .args
+                    .iter()
+                    .position(|a| a.to_string_lossy().ends_with(".AppImage"))
+                    .unwrap();
+                c.args[after + 1..]
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .collect()
     }
 
     fn setup() -> (tempfile::TempDir, Paths, PathBuf) {
@@ -589,22 +739,32 @@ mod tests {
         (d, paths, dl)
     }
 
+    fn left_in(paths: &Paths) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(&paths.appimages)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
     #[test]
     fn appimage_install_copies_extracts_and_writes_desktop() {
         let (_d, paths, dl) = setup();
         let file = dl.join("Krita-5.2.AppImage");
         fs::write(&file, fake_elf(512, 4096)).unwrap();
         let runner = FakeRunner::default();
-        extracts(
+        squash(
             &runner,
             vec![
                 (
                     "org.kde.krita.desktop",
-                    Ok(b"[Desktop Entry]\nName=Krita\nExec=krita %F\nIcon=krita\nCategories=Graphics;2DGraphics;\nMimeType=image/png;\n[Desktop Action x]\nName=Evil\n"),
+                    Node::File(b"[Desktop Entry]\nName=Krita\nExec=krita %F\nIcon=krita\nCategories=Graphics;2DGraphics;\nMimeType=image/png;\n[Desktop Action x]\nName=Evil\n"),
                 ),
-                (".DirIcon", Err("krita.png")),
-                ("krita.png", Err("usr/share/icons/krita.png")),
-                ("usr/share/icons/krita.png", Ok(PNG)),
+                (".DirIcon", Node::Link("krita.png")),
+                ("krita.png", Node::Link("usr/share/icons/krita.png")),
+                ("usr/share/icons/krita.png", Node::File(PNG)),
             ],
         );
         let mut steps = Vec::new();
@@ -632,20 +792,22 @@ mod tests {
                 i = icon.display()
             )
         );
-        // Only the copy was read (never the original), and nothing ran it.
+        // Only the copy was read, by unsquashfs, never run; each extraction
+        // took one regular file, found by listing first.
         for c in runner.calls.lock().unwrap().iter() {
             assert_eq!(c.program, "unsquashfs");
             assert!(c.args.contains(&copy.clone().into_os_string()));
             assert!(c.timeout.is_some());
         }
+        assert_eq!(
+            extracted(&runner),
+            [
+                vec!["org.kde.krita.desktop".to_string()],
+                vec!["usr/share/icons/krita.png".to_string()]
+            ]
+        );
         assert!(steps.last() == Some(&1.0));
-        // Nothing left over in Safyre's folder.
-        let left: Vec<_> = fs::read_dir(&paths.appimages)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name())
-            .collect();
-        assert_eq!(left.len(), 2, "{left:?}"); // the copy and icons/
+        assert_eq!(left_in(&paths), ["icons", "krita-5-2.AppImage"]);
         assert!(file.exists(), "the installer stays (asked about later)");
         // Installing it again gets a name of its own.
         let again = install(&file, &paths, &runner, &mut |_| {}).unwrap();
@@ -658,11 +820,11 @@ mod tests {
         let file = dl.join("My \"App\" $HOME; rm -rf ~ `x`.AppImage");
         fs::write(&file, fake_elf(512, 1024)).unwrap();
         let runner = FakeRunner::default();
-        extracts(
+        squash(
             &runner,
             vec![(
                 "a.desktop",
-                Ok(b"[Desktop Entry]\nName=Evil\\nExec=rm -rf ~\x07\nComment=\nIcon=../../../etc/passwd\nCategories=$(x);Game\n"),
+                Node::File(b"[Desktop Entry]\nName=Evil\\nExec=rm -rf ~\x07\nComment=\nIcon=../../../etc/passwd\nCategories=$(x);Game\n"),
             )],
         );
         let done = install(&file, &paths, &runner, &mut |_| {}).unwrap();
@@ -673,7 +835,7 @@ mod tests {
         assert_eq!(lines[2], "Name=EvilnExec=rm -rf ~");
         assert!(lines.iter().filter(|l| l.starts_with("Exec=")).count() == 1);
         assert!(text.contains("Categories=x;Game\n"));
-        assert!(!text.contains("Icon="));
+        assert!(text.contains("Icon=application-x-executable\n"));
         assert!(!text.contains("passwd"));
     }
 
@@ -686,39 +848,23 @@ mod tests {
         fs::write(&file, fake_elf(512, 1024)).unwrap();
         let runner = FakeRunner::default();
         let abs: &'static str = Box::leak(outside.to_string_lossy().into_owned().into_boxed_str());
-        extracts(
+        squash(
             &runner,
             vec![
-                ("x.desktop", Ok(b"[Desktop Entry]\nName=X\nIcon=x\n")),
-                (".DirIcon", Err(abs)),
-                ("x.png", Err("../../../../outside.png")),
-                ("x.svg", Err("sub/../../x.svg")),
+                (
+                    "x.desktop",
+                    Node::File(b"[Desktop Entry]\nName=X\nIcon=x\n"),
+                ),
+                (".DirIcon", Node::Link(abs)),
+                ("x.png", Node::Link("../../../../outside.png")),
+                ("x.svg", Node::Link("sub/../../x.svg")),
             ],
         );
         let done = install(&file, &paths, &runner, &mut |_| {}).unwrap();
         assert!(!paths.appimages.join("icons").exists());
         let text = fs::read_to_string(paths.applications.join(&done.desktops[0])).unwrap();
-        assert!(!text.contains("Icon="));
-        // A link to a folder outside, then a file in it.
-        let (d2, paths2, dl2) = setup();
-        fs::create_dir_all(d2.path().join("evil")).unwrap();
-        fs::write(d2.path().join("evil/i.png"), PNG).unwrap();
-        let file2 = dl2.join("y.AppImage");
-        fs::write(&file2, fake_elf(512, 1024)).unwrap();
-        let runner2 = FakeRunner::default();
-        let evil: &'static str = Box::leak(
-            d2.path()
-                .join("evil")
-                .to_string_lossy()
-                .into_owned()
-                .into_boxed_str(),
-        );
-        extracts(
-            &runner2,
-            vec![("dir", Err(evil)), (".DirIcon", Err("dir/i.png"))],
-        );
-        install(&file2, &paths2, &runner2, &mut |_| {}).unwrap();
-        assert!(!paths2.appimages.join("icons").exists());
+        assert!(text.contains("Icon=application-x-executable\n"));
+        assert_eq!(extracted(&runner), [vec!["x.desktop".to_string()]]);
     }
 
     #[test]
@@ -727,11 +873,15 @@ mod tests {
         let file = dl.join("x.AppImage");
         fs::write(&file, fake_elf(512, 1024)).unwrap();
         let runner = FakeRunner::default();
-        extracts(
+        squash(
             &runner,
             vec![
-                ("x.desktop", Ok(b"[Desktop Entry]\nName=X\nIcon=-ls\n")),
-                ("-d", Ok(PNG)),
+                (
+                    "x.desktop",
+                    Node::File(b"[Desktop Entry]\nName=X\nIcon=-ls\n"),
+                ),
+                ("-ls.png", Node::File(PNG)),
+                ("[x].desktop", Node::File(b"[Desktop Entry]\nName=Glob\n")),
             ],
         );
         install(&file, &paths, &runner, &mut |_| {}).unwrap();
@@ -739,15 +889,71 @@ mod tests {
         for c in runner.calls.lock().unwrap().iter() {
             let after = c.args.iter().skip_while(|a| **a != copy).skip(1);
             for a in after {
-                assert!(!a.to_string_lossy().starts_with('-'), "{}", c.line());
+                let a = a.to_string_lossy();
+                assert!(!a.starts_with('-'), "{}", c.line());
+                assert!(
+                    !a.starts_with('['),
+                    "a name is never a pattern: {}",
+                    c.line()
+                );
             }
         }
     }
 
     #[test]
-    fn falls_back_to_appimage_extract_with_timeout() {
+    fn directories_and_big_files_are_not_extracted() {
+        let (_d, paths, dl) = setup();
+        let file = dl.join("x.AppImage");
+        fs::write(&file, fake_elf(512, 1024)).unwrap();
+        let runner = FakeRunner::default();
+        squash(
+            &runner,
+            vec![
+                ("a.desktop", Node::Dir),
+                ("b.desktop", Node::Big(10 << 20)),
+                (
+                    "c.desktop",
+                    Node::File(b"[Desktop Entry]\nName=C\nIcon=c\n"),
+                ),
+                (".DirIcon", Node::Big(50 << 20)),
+                ("c.png", Node::Dir),
+                ("c.svg", Node::File(b"<svg xmlns='x'></svg>")),
+            ],
+        );
+        let done = install(&file, &paths, &runner, &mut |_| {}).unwrap();
+        assert_eq!(
+            extracted(&runner),
+            [vec!["c.desktop".to_string()], vec!["c.svg".to_string()]]
+        );
+        let text = fs::read_to_string(paths.applications.join(&done.desktops[0])).unwrap();
+        assert!(text.contains("Name=C\n"));
+        assert!(paths.appimages.join("icons/x.svg").exists());
+    }
+
+    #[test]
+    fn a_listing_naming_a_path_twice_is_not_trusted() {
         let (_d, paths, dl) = setup();
         let file = dl.join("Tool.AppImage");
+        fs::write(&file, fake_elf(512, 1024)).unwrap();
+        let runner = FakeRunner::default();
+        // A file name with a newline can forge a listing line.
+        squash(
+            &runner,
+            vec![
+                ("a.desktop", Node::Dir),
+                ("a.desktop", Node::File(b"[Desktop Entry]\nName=Forged\n")),
+            ],
+        );
+        let done = install(&file, &paths, &runner, &mut |_| {}).unwrap();
+        assert!(extracted(&runner).is_empty());
+        let text = fs::read_to_string(paths.applications.join(&done.desktops[0])).unwrap();
+        assert!(text.contains("Name=Tool\n"));
+    }
+
+    #[test]
+    fn unreadable_squashfs_installs_without_metadata() {
+        let (_d, paths, dl) = setup();
+        let file = dl.join("Tool 2.AppImage");
         fs::write(&file, fake_elf(512, 1024)).unwrap();
         let runner = FakeRunner::default();
         runner.on(
@@ -755,45 +961,34 @@ mod tests {
             1,
             "FATAL ERROR: can't find a SQUASHFS superblock",
         );
-        let copy = paths.appimages.join("tool.AppImage");
-        runner.on_do(&copy.to_string_lossy(), 0, "", |cmd| {
-            let root = cmd.cwd.as_ref().unwrap().join("squashfs-root");
-            fs::create_dir_all(&root).unwrap();
-            if cmd.args[1] == "*.desktop" {
-                fs::write(root.join("tool.desktop"), "[Desktop Entry]\nName=Tool\n").unwrap();
-            } else if cmd.args[1] == ".DirIcon" {
-                fs::write(root.join(".DirIcon"), "<svg xmlns='x'></svg>").unwrap();
-            }
-        });
         let done = install(&file, &paths, &runner, &mut |_| {}).unwrap();
+        let copy = paths.appimages.join("tool-2.AppImage");
         let calls = runner.calls.lock().unwrap().clone();
-        let own: Vec<_> = calls.iter().filter(|c| c.program == copy).collect();
-        assert!(!own.is_empty());
-        for c in own {
-            assert_eq!(c.args[0], "--appimage-extract");
-            assert_eq!(c.timeout, Some(EXTRACT_TIMEOUT));
-            assert!(c.cwd.as_ref().unwrap().starts_with(&paths.appimages));
-        }
         assert!(
-            !calls.iter().any(|c| c.program == file.as_os_str()),
-            "never the original"
+            calls.iter().all(|c| c.program == "unsquashfs"),
+            "nothing else runs"
         );
-        assert!(paths.appimages.join("icons/tool.svg").exists());
+        assert!(!calls.iter().any(|c| c.program == copy.as_os_str()));
         let text = fs::read_to_string(paths.applications.join(&done.desktops[0])).unwrap();
-        assert!(text.contains("Name=Tool\n"));
-        assert!(!paths.appimages.join(".extract-tool").exists());
+        assert!(text.contains("Name=Tool 2\n"), "{text}");
+        assert!(text.contains("Icon=application-x-executable\n"));
+        assert_eq!(left_in(&paths), ["tool-2.AppImage"]);
     }
 
     #[test]
     fn not_an_appimage_is_refused_and_leaves_nothing() {
         let (_d, paths, dl) = setup();
         let file = dl.join("fake.AppImage");
-        fs::write(&file, "#!/bin/sh\nrm -rf ~\n").unwrap();
         let runner = FakeRunner::default();
-        assert_eq!(
-            install(&file, &paths, &runner, &mut |_| {}),
-            Err("That isn't an AppImage".into())
-        );
+        let mut elf_only = fake_elf(512, 1024);
+        elf_only[8..11].copy_from_slice(b"\0\0\0");
+        for bytes in [b"#!/bin/sh\nrm -rf ~\n".to_vec(), elf_only] {
+            fs::write(&file, bytes).unwrap();
+            assert_eq!(
+                install(&file, &paths, &runner, &mut |_| {}),
+                Err("Not an AppImage".into())
+            );
+        }
         assert!(runner.lines().is_empty());
         assert!(!paths.appimages.exists());
     }
@@ -845,6 +1040,9 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Made App\nExec=AppRun\nIcon=made\n",
         )
         .unwrap();
+        // A folder named like an entry: never taken out.
+        fs::create_dir_all(tree.join("a.desktop/deep")).unwrap();
+        fs::write(tree.join("a.desktop/deep/big"), vec![0u8; 1 << 20]).unwrap();
         fs::write(tree.join("usr/share/icons/made.png"), PNG).unwrap();
         std::os::unix::fs::symlink("usr/share/icons/made.png", tree.join("made.png")).unwrap();
         std::os::unix::fs::symlink("made.png", tree.join(".DirIcon")).unwrap();
@@ -872,6 +1070,8 @@ mod tests {
             .unwrap();
         assert!(made.ok(), "{made:?}");
         let mut img = fs::read("/usr/bin/true").unwrap();
+        // The AppImage magic sits in the ELF header's padding.
+        img[8..11].copy_from_slice(b"AI\x02");
         let runtime = img.len() as u64;
         img.extend(fs::read(&fs_img).unwrap());
         let file = dl.join("Made App.AppImage");
@@ -884,6 +1084,6 @@ mod tests {
             fs::read(paths.appimages.join("icons/made-app.png")).unwrap(),
             PNG
         );
-        assert!(!paths.appimages.join(".extract-made-app").exists());
+        assert_eq!(left_in(&paths), ["icons", "made-app.AppImage"]);
     }
 }

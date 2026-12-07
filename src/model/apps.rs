@@ -95,12 +95,7 @@ impl Known {
                 .as_secs();
             text.push_str(&format!("{secs}\t{id}\n"));
         }
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.file.with_extension("tsv.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.file)
+        crate::model::install::write_atomic(&self.file, &text)
     }
 }
 

@@ -131,6 +131,9 @@ pub struct Record {
     pub desktops: Vec<String>,
     /// The installer it came from (empty if none).
     pub from: PathBuf,
+    /// RPM: the transaction that installed it (`%{INSTALLTID}`); it must
+    /// still be that one to be uninstalled from here.
+    pub tid: String,
 }
 
 /// A desktop file id Safyre will write down: plain characters only.
@@ -177,7 +180,8 @@ fn unescape(s: &str) -> String {
 }
 
 /// What Safyre installed: `~/.config/safyre-files/installed.tsv`, one line
-/// each: kind, key, desktop ids (`;`), installer path (escaped).
+/// each: kind, key, desktop ids (`;`), RPM install transaction, installer
+/// path (escaped).
 #[derive(Debug, Clone)]
 pub struct Ledger {
     file: PathBuf,
@@ -194,10 +198,13 @@ impl Ledger {
             return l;
         };
         for line in text.lines() {
-            let f: Vec<&str> = line.splitn(4, '\t').collect();
-            let [kind, key, desktops, from] = f[..] else {
+            let f: Vec<&str> = line.splitn(5, '\t').collect();
+            let [kind, key, desktops, tid, from] = f[..] else {
                 continue;
             };
+            if !tid.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
             let Some(kind) = Kind::from_word(kind) else {
                 continue;
             };
@@ -214,6 +221,7 @@ impl Ledger {
                 key: key.to_string(),
                 desktops,
                 from: PathBuf::from(unescape(from)),
+                tid: tid.to_string(),
             });
         }
         l
@@ -228,19 +236,15 @@ impl Ledger {
         let mut text = String::new();
         for r in &self.records {
             text.push_str(&format!(
-                "{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\n",
                 r.kind.word(),
                 r.key,
                 r.desktops.join(";"),
+                r.tid,
                 escape(&r.from.to_string_lossy())
             ));
         }
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.file.with_extension("tsv.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.file)
+        write_atomic(&self.file, &text)
     }
 
     /// Add (or replace the one with the same kind and key).
@@ -304,13 +308,39 @@ impl Settings {
                 "remove-installers=no\n"
             });
         }
-        if let Some(dir) = self.file.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self.file.with_extension("tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(&tmp, &self.file)
+        write_atomic(&self.file, &text)
     }
+}
+
+/// A name no other process (another window) picks at the same moment:
+/// the process id and a number that differs on each call.
+pub fn unique() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    format!(
+        "{}-{:x}{:x}",
+        std::process::id(),
+        nanos,
+        N.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// Write `file` whole or not at all, through a temporary file of this
+/// process's own (two windows never share one).
+pub fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+    let dir = file.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", unique()));
+    let written = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, file));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Packages that are Safyre itself: never removed from here.
@@ -335,7 +365,8 @@ pub fn removal(app: &App, ledger: &Ledger, paths: &Paths) -> Removal {
         let shown_is_it = match r.kind {
             Kind::AppImage => app.file.parent() == Some(&*paths.applications),
             Kind::FlatpakRef => app.file.starts_with(&paths.flatpak_exports),
-            Kind::Rpm => app.file.starts_with("/usr/share/applications"),
+            // Without its install transaction it can't be checked later.
+            Kind::Rpm => app.file.starts_with("/usr/share/applications") && !r.tid.is_empty(),
         };
         if !ours && shown_is_it {
             return Removal::Remove(r.clone());
@@ -349,6 +380,7 @@ pub fn removal(app: &App, ledger: &Ledger, paths: &Paths) -> Removal {
             .unwrap_or_else(|| app.id.trim_end_matches(".desktop").to_string());
         if flatpak::valid_app_id(&id) {
             return Removal::Remove(Record {
+                tid: String::new(),
                 kind: Kind::FlatpakRef,
                 key: id,
                 desktops: vec![app.id.clone()],
@@ -401,7 +433,7 @@ pub fn uninstall(
     match record.kind {
         Kind::AppImage => appimage::uninstall(&record.key, paths),
         Kind::FlatpakRef => flatpak::uninstall(&record.key, runner, progress),
-        Kind::Rpm => rpm::uninstall(&record.key, runner, progress),
+        Kind::Rpm => rpm::uninstall(&record.key, &record.tid, runner, progress),
     }
 }
 
@@ -431,7 +463,52 @@ mod tests {
             key: key.into(),
             desktops: desk.iter().map(|s| s.to_string()).collect(),
             from: from.into(),
+            // RPMs Safyre installed carry their install transaction.
+            tid: if kind == Kind::Rpm {
+                "1765100000".into()
+            } else {
+                String::new()
+            },
         }
+    }
+
+    #[test]
+    fn rpm_without_its_install_transaction_is_not_removable() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(d.path());
+        let mut l = Ledger::load(&paths.ledger());
+        let mut r = rec(Kind::Rpm, "tree", &["tree.desktop"], "");
+        r.tid = String::new();
+        l.add(r);
+        let tree = app_at(Path::new("/usr/share/applications/tree.desktop"), None);
+        assert_eq!(removal(&tree, &l, &paths), Removal::System);
+        // A transaction id that isn't a number: the line is skipped.
+        std::fs::write(paths.ledger(), "rpm\ttree\ttree.desktop\t12x\t\n").ok();
+        std::fs::create_dir_all(&paths.config).unwrap();
+        std::fs::write(paths.ledger(), "rpm\ttree\ttree.desktop\t12x\t\n").unwrap();
+        assert!(Ledger::load(&paths.ledger()).records.is_empty());
+    }
+
+    #[test]
+    fn saving_uses_a_temporary_file_of_its_own() {
+        assert_ne!(unique(), unique());
+        assert!(unique().starts_with(&format!("{}-", std::process::id())));
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("cfg/installed.tsv");
+        // Another window's temporary file is left alone.
+        std::fs::create_dir_all(d.path().join("cfg")).unwrap();
+        let theirs = d.path().join("cfg/installed.tsv.tmp");
+        std::fs::write(&theirs, "theirs").unwrap();
+        let mut l = Ledger::load(&f);
+        l.add(rec(Kind::Rpm, "tree", &[], ""));
+        l.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "theirs");
+        let left: Vec<_> = std::fs::read_dir(d.path().join("cfg"))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(left.len(), 2, "the file and theirs, no leftovers");
+        assert_eq!(Ledger::load(&f).records[0].tid, "1765100000");
     }
 
     #[test]
@@ -473,9 +550,9 @@ mod tests {
         let f = d.path().join("installed.tsv");
         std::fs::write(
             &f,
-            "rpm\t-rf\t\t\nrpm\tbad name\t\t\nnope\tx\t\t\nrpm\ttree\n\
-             flatpak\torg.a.B\tevil;../../x.desktop;org.a.B.desktop\t/f\n\
-             appimage\t../x\t\t\nrpm\ttree\ttree.desktop\t\n",
+            "rpm\t-rf\t\t\t\nrpm\tbad name\t\t\t\nnope\tx\t\t\t\nrpm\ttree\n\
+             flatpak\torg.a.B\tevil;../../x.desktop;org.a.B.desktop\t\t/f\n\
+             appimage\t../x\t\t\t\nrpm\ttree\ttree.desktop\t1765100000\t\n",
         )
         .unwrap();
         let l = Ledger::load(&f);

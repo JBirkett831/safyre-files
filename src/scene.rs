@@ -1895,6 +1895,7 @@ mod tests {
         let mut s = state(d.path());
         s.apps = vec![an_app("Firefox"), an_app("tree")];
         s.ledger.add(crate::model::install::Record {
+            tid: "1765100000".into(),
             kind: crate::model::install::Kind::Rpm,
             key: "tree".into(),
             desktops: vec!["tree.desktop".into()],
