@@ -538,8 +538,28 @@ impl State {
     }
 
     /// Whether `p` is the Trash or somewhere in it.
+    /// (The thing itself not followed if it is a link.)
     fn in_trash(&self, p: &Path) -> bool {
-        p.starts_with(self.trash.root())
+        let root = std::fs::canonicalize(self.trash.root())
+            .unwrap_or_else(|_| self.trash.root().to_path_buf());
+        p.starts_with(self.trash.root()) || ops::real_place(p).starts_with(root)
+    }
+
+    /// Whether a folder is the Trash or in it, however it is reached.
+    fn folder_in_trash(&self, p: &Path) -> bool {
+        let root = std::fs::canonicalize(self.trash.root())
+            .unwrap_or_else(|_| self.trash.root().to_path_buf());
+        self.in_trash(p) || std::fs::canonicalize(p).is_ok_and(|c| c.starts_with(root))
+    }
+
+    /// Whether `p` is something the running job is moving, or in it, or
+    /// holds it.
+    fn busy_with(&self, p: &Path) -> bool {
+        self.busy.as_ref().is_some_and(|b| {
+            b.picked
+                .iter()
+                .any(|q| p.starts_with(&q.path) || q.path.starts_with(p))
+        })
     }
 
     /// The real folder you're in, if you're in one.
@@ -555,7 +575,7 @@ impl State {
     fn dest(&self, place: &Place) -> Result<Dest, &'static str> {
         match place {
             Place::Home => Ok(Dest::Folder(self.home.clone())),
-            Place::Folder(p) if self.in_trash(p) => Err(TRASH_FIXED),
+            Place::Folder(p) if self.folder_in_trash(p) => Err(TRASH_FIXED),
             Place::Folder(p) => Ok(Dest::Folder(p.clone())),
             Place::Trash => Ok(Dest::Trash),
             Place::Recent => Err("Recent isn't a real folder"),
@@ -874,7 +894,18 @@ impl State {
                     .iter()
                     .any(|q| q.path != p.path && p.path.starts_with(&q.path))
             })
-            .map(|p| Item::new(p.path.clone(), dir.clone()))
+            .map(|p| {
+                let mut item = Item::new(p.path.clone(), dir.clone());
+                // Out of the Trash under its own name, not the Trash's.
+                if let Some(name) = self
+                    .trash
+                    .trashed(&p.path)
+                    .and_then(|t| t.from.file_name().map(|n| n.to_os_string()))
+                {
+                    item.name = name;
+                }
+                item
+            })
             .collect();
         let job = Job {
             mode,
@@ -999,6 +1030,9 @@ impl State {
         if self.in_trash(&p.path) {
             return Err(TRASH_FIXED);
         }
+        if self.busy_with(&p.path) {
+            return Err("Wait for the move to finish");
+        }
         let here = self.here();
         if p.path.parent().is_none() || p.path.parent() != here.as_deref() {
             return Err("Pick one thing in this folder to rename");
@@ -1025,8 +1059,8 @@ impl State {
         let Some(t) = self.typing.clone() else {
             return Effect::None;
         };
-        let name = t.text.trim().to_string();
-        if name.is_empty() || name == "." || name == ".." {
+        let name = t.text.clone();
+        if name.trim().is_empty() || name == "." || name == ".." {
             return self.say("Type a name");
         }
         if name.contains('/') {
@@ -1062,6 +1096,10 @@ impl State {
                         self.say(&format!("Couldn't rename it: {e}"))
                     }
                 }
+            }
+            Naming::NewDrop(dir) if self.busy_with(&dir) => {
+                self.typing = None;
+                self.say("Wait for the move to finish")
             }
             Naming::NewDrop(dir) => match std::fs::create_dir(dir.join(&name)) {
                 Ok(()) => {
@@ -2136,5 +2174,93 @@ mod tests {
         let m = f.home.path().join("Music");
         assert_eq!(fs::read_to_string(m.join("notes.txt")).unwrap(), "home");
         assert_eq!(fs::read_to_string(m.join("notes (2).txt")).unwrap(), "dl");
+    }
+
+    #[test]
+    fn leaving_the_trash_takes_the_original_name() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        fs::write(f.home.path().join("Music/todo.txt"), "music").unwrap();
+        f.state.on_action(Action::PickFile(0), now);
+        let e = f.state.on_action(Action::TrashIt, now);
+        finish(&mut f, e, now);
+        let now = go_into(&mut f, "Music", now);
+        f.state.on_action(Action::PickFile(0), now);
+        let e = f.state.on_action(Action::TrashIt, now);
+        finish(&mut f, e, now);
+        f.state.on_action(Action::Ring(0), now);
+        let now = go_into(&mut f, "Trash", now + ZOOM_TIME);
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::PickFile(1), now);
+        f.state.on_action(Action::Ring(0), now);
+        let now = now + ZOOM_TIME;
+        let i = folder_index(&mut f, "Documents");
+        let e = f.state.on_action(Action::PutIn(i), now);
+        assert!(f.state.ask.as_ref().unwrap().among());
+        let _ = e;
+        let e = f.state.on_action(Action::Answer(Clash::KeepBoth), now);
+        finish(&mut f, e, now);
+        let d = f.home.path().join("Documents");
+        assert!(d.join("todo.txt").exists());
+        assert!(d.join("todo (2).txt").exists());
+        assert!(!d.join("todo.2.txt").exists());
+        assert!(f.state.trash.list().is_empty());
+    }
+
+    #[test]
+    fn rename_keeps_spaces_but_not_only_spaces() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::Rename, now);
+        f.state.typing.as_mut().unwrap().text = "   ".into();
+        f.state.on_action(Action::Confirm, now);
+        assert!(f.state.typing.is_some());
+        f.state.typing.as_mut().unwrap().text = " a b ".into();
+        f.state.on_action(Action::Confirm, now);
+        assert!(f.home.path().join(" a b ").exists());
+    }
+
+    #[test]
+    fn no_rename_or_new_drop_in_what_is_being_moved() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let docs = f.home.path().join("Documents");
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.busy = Some(Busy {
+            progress: 0.1,
+            verb: "Moving",
+            picked: vec![Picked {
+                path: docs.clone(),
+                name: "Documents".into(),
+                folder: true,
+                app: false,
+            }],
+        });
+        f.state.on_action(Action::Rename, now);
+        assert!(f.state.typing.is_none());
+        assert!(f.state.message.is_some());
+        f.state.selection.clear();
+        f.state.on_action(Action::EmptySpot(1.0, 1.0), now);
+        f.state.on_action(Action::Choose(Choice::NewDrop), now);
+        f.state.on_action(Action::Type("X".into()), now);
+        f.state.on_action(Action::Confirm, now);
+        assert!(!docs.join("X").exists());
+    }
+
+    #[test]
+    fn the_trash_reached_through_a_link_is_still_the_trash() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        fs::create_dir_all(f.state.trash.files()).unwrap();
+        std::os::unix::fs::symlink(f.state.trash.files(), f.home.path().join("T")).unwrap();
+        f.state.on_action(Action::PickFile(0), now);
+        f.state
+            .location
+            .enter(Place::Folder(f.home.path().join("T")));
+        f.state.refresh();
+        f.state.on_action(Action::EmptySpot(1.0, 1.0), now);
+        assert_eq!(f.state.message.as_deref(), Some(TRASH_FIXED));
     }
 }
