@@ -1,0 +1,166 @@
+//! Where you are: a stack of places from Home inward. Each place you came
+//! through is a ring around the one you're in.
+
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Place {
+    Home,
+    Folder(PathBuf),
+    Recent,
+    Applications,
+}
+
+impl Place {
+    pub fn name(&self) -> String {
+        match self {
+            Place::Home => "Home".into(),
+            Place::Recent => "Recent".into(),
+            Place::Applications => "Applications".into(),
+            Place::Folder(p) => p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Location {
+    stack: Vec<Place>,
+}
+
+impl Location {
+    pub fn home() -> Location {
+        Location {
+            stack: vec![Place::Home],
+        }
+    }
+
+    pub fn enter(&mut self, p: Place) {
+        self.stack.push(p);
+    }
+
+    /// Go back out to the place at `depth` (0 = Home).
+    pub fn back_to(&mut self, depth: usize) {
+        self.stack.truncate(depth + 1);
+    }
+
+    /// One step out; false at Home.
+    pub fn up(&mut self) -> bool {
+        if self.stack.len() > 1 {
+            self.stack.pop();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn current(&self) -> &Place {
+        self.stack.last().expect("Home is always there")
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.len() - 1
+    }
+
+    pub fn names(&self) -> Vec<String> {
+        self.stack.iter().map(Place::name).collect()
+    }
+}
+
+/// Rings at most shown one by one; further out they merge into one.
+pub const MAX_RINGS: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ring {
+    Single { depth: usize, name: String },
+    Merged { depths: Vec<usize>, label: String },
+}
+
+/// The rings around the current place (the last name), outermost first.
+pub fn visible_rings(names: &[String]) -> Vec<Ring> {
+    let ancestors = names.len().saturating_sub(1);
+    let merged = ancestors.saturating_sub(MAX_RINGS);
+    let mut rings = Vec::new();
+    if merged > 0 {
+        let label = names[..merged.min(2)].join(" › ") + " › …";
+        rings.push(Ring::Merged {
+            depths: (0..merged).collect(),
+            label,
+        });
+    }
+    for depth in merged..ancestors {
+        rings.push(Ring::Single {
+            depth,
+            name: names[depth].clone(),
+        });
+    }
+    rings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn rings_none_at_home() {
+        assert!(visible_rings(&s(&["Home"])).is_empty());
+    }
+
+    #[test]
+    fn rings_one_per_ancestor() {
+        assert_eq!(
+            visible_rings(&s(&["Home", "Documents", "School"])),
+            vec![
+                Ring::Single {
+                    depth: 0,
+                    name: "Home".into()
+                },
+                Ring::Single {
+                    depth: 1,
+                    name: "Documents".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rings_merge_beyond_four() {
+        let rings = visible_rings(&s(&["Home", "A", "B", "C", "D", "E", "F"]));
+        assert_eq!(
+            rings[0],
+            Ring::Merged {
+                depths: vec![0, 1],
+                label: "Home › A › …".into()
+            }
+        );
+        let singles: Vec<usize> = rings[1..]
+            .iter()
+            .map(|r| match r {
+                Ring::Single { depth, .. } => *depth,
+                Ring::Merged { .. } => panic!("only one merged ring"),
+            })
+            .collect();
+        assert_eq!(singles, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn back_to_and_up() {
+        let mut l = Location::home();
+        assert!(!l.up());
+        l.enter(Place::Folder("/h/Documents".into()));
+        l.enter(Place::Folder("/h/Documents/School".into()));
+        assert_eq!(l.names(), ["Home", "Documents", "School"]);
+        l.back_to(1);
+        assert_eq!(l.current(), &Place::Folder("/h/Documents".into()));
+        assert!(l.up());
+        assert_eq!(l.current(), &Place::Home);
+        l.back_to(5);
+        assert_eq!(l.current(), &Place::Home);
+    }
+}

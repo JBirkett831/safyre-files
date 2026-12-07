@@ -6,6 +6,16 @@ use std::{
     time::SystemTime,
 };
 
+/// Folders never looked inside for glow or Recent: build output, caches.
+pub const SKIP_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".git",
+    "__pycache__",
+    "build",
+    ".cache",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Folder,
