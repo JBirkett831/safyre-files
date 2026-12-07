@@ -426,9 +426,10 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
             Slot::Drop => {
                 let f = &contents.folders[p.index];
                 let (dw, dh) = (p.w * scale, p.h * scale);
-                // Search lights what matches and dims the rest.
-                let lit = state.lit(&f.name);
-                let alpha = if lit == Some(false) {
+                // Search lights what matches (and, softer, what holds a
+                // match) and dims the rest.
+                let light = state.light(f);
+                let alpha = if light == Some(0.0) {
                     alpha * 0.3
                 } else {
                     alpha
@@ -438,7 +439,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     y,
                     w: dw,
                     h: dh,
-                    glow: if lit == Some(true) { 1.0 } else { f.glow },
+                    glow: f.glow.max(light.unwrap_or(0.0)),
                     selected: state.is_picked(f),
                     alpha,
                 });
@@ -516,9 +517,9 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                 let icon = app.and_then(|a| a.icon.clone());
                 // A faint bead: an installer that isn't installed.
                 let faint = if f.dim { 0.4 } else { 1.0 };
-                let lit = state.lit(&f.name);
+                let light = state.light(f);
                 let found = f.path.is_some() && f.path == state.found;
-                let alpha = if lit == Some(false) {
+                let alpha = if light == Some(0.0) {
                     alpha * 0.3
                 } else {
                     alpha
@@ -527,10 +528,10 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     x,
                     y: y - 8.0 * scale,
                     r: BEAD_R * scale * if icon.is_some() { 1.3 } else { 1.0 },
-                    glow: if lit == Some(true) || found {
+                    glow: if found {
                         1.0
                     } else {
-                        f.glow
+                        f.glow.max(light.unwrap_or(0.0))
                     },
                     icon,
                     selected: state.is_picked(f),
@@ -689,7 +690,7 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         && (!carried.is_empty() || state.busy.is_some() || state.app_busy.is_some())
     {
         // Too small a window: no cluster (Esc still lets go).
-        fit_low(frame, (menu.len() as f32 * 70.0).max(330.0), ph)
+        fit_low(frame, (menu.len() as f32 * 80.0).max(330.0), ph)
     } else {
         None
     };

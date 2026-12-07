@@ -69,6 +69,8 @@ pub struct Search {
     /// What the index covers: these folders, hidden names or not.
     pub roots: Vec<PathBuf>,
     pub hidden: bool,
+    /// Every folder that holds a match somewhere inside (they light too).
+    pub holding: std::collections::HashSet<PathBuf>,
 }
 
 /// Something search found.
@@ -94,6 +96,11 @@ pub struct PeekView {
 
 /// A line of peeked text is this high (scrolling moves by lines).
 pub const PEEK_LINE: f32 = 15.0;
+
+/// How brightly a drop holding a match lights.
+pub const HOLDS: f32 = 0.6;
+/// Matches whose folders light, at most.
+const HOLDING: usize = 5000;
 
 /// Results shown at most.
 pub const HITS: usize = 5;
@@ -162,10 +169,19 @@ impl State {
         }
     }
 
-    /// Whether `name` is lit by the search under way.
-    pub fn lit(&self, name: &str) -> Option<bool> {
-        let q = self.search.as_ref()?.query.trim().to_lowercase();
-        Some(search::how_well(name, &q).is_some())
+    /// How the search under way lights `s`: 1 when its name matches,
+    /// `HOLDS` when something inside it does, 0 (dimmed) otherwise; None
+    /// when there is no search.
+    pub fn light(&self, s: &super::Shown) -> Option<f32> {
+        let search = self.search.as_ref()?;
+        let q = search.query.trim().to_lowercase();
+        Some(if search::how_well(&s.name, &q).is_some() {
+            1.0
+        } else if s.path.as_ref().is_some_and(|p| search.holding.contains(p)) {
+            HOLDS
+        } else {
+            0.0
+        })
     }
 
     pub(super) fn search_type(&mut self, text: &str, now: SystemTime) -> Effect {
@@ -192,6 +208,7 @@ impl State {
             index: None,
             roots: roots.clone(),
             hidden,
+            holding: Default::default(),
         });
         self.rehit(now);
         Effect::Index { roots, hidden }
@@ -224,8 +241,9 @@ impl State {
     fn rehit(&mut self, now: SystemTime) {
         let Some(s) = &self.search else { return };
         let q = s.query.trim().to_lowercase();
+        let (index, roots) = (s.index.clone(), s.roots.clone());
         let here = self.here();
-        let found: Vec<(String, PathBuf, bool)> = match &s.index {
+        let found: Vec<(String, PathBuf, bool)> = match &index {
             Some(index) => search::rank(index, &q, here.as_deref(), HITS)
                 .into_iter()
                 .map(|i| {
@@ -257,6 +275,18 @@ impl State {
                     .collect()
             }
         };
+        let mut holding = std::collections::HashSet::new();
+        if let Some(index) = &index {
+            for i in search::rank(index, &q, None, HOLDING) {
+                let mut p = index[i].path.parent();
+                while let Some(dir) = p {
+                    if !holding.insert(dir.to_path_buf()) || roots.iter().any(|r| r == dir) {
+                        break;
+                    }
+                    p = dir.parent();
+                }
+            }
+        }
         let hits: Vec<Hit> = found
             .into_iter()
             .map(|(name, path, folder)| Hit {
@@ -269,6 +299,7 @@ impl State {
         if let Some(s) = &mut self.search {
             s.chosen = s.chosen.min(hits.len().saturating_sub(1));
             s.hits = hits;
+            s.holding = holding;
         }
     }
 
@@ -662,15 +693,31 @@ mod tests {
     fn matches_light_and_others_dim() {
         let mut f = fixture();
         let now = SystemTime::now();
+        let shown = |f: &mut Fixture, name: &str| {
+            let c = f.state.contents(now).clone();
+            c.folders
+                .iter()
+                .chain(&c.files)
+                .find(|s| s.name == name)
+                .unwrap()
+                .clone()
+        };
+        let music = shown(&mut f, "Music");
         assert_eq!(
-            f.state.lit("Music"),
+            f.state.light(&music),
             None,
             "no search: nothing lit or dimmed"
         );
         type_in(&mut f, "MUS", now);
-        assert_eq!(f.state.lit("Music"), Some(true));
-        assert_eq!(f.state.lit("Documents"), Some(false));
+        assert_eq!(f.state.light(&music), Some(1.0));
+        let docs = shown(&mut f, "Documents");
+        assert_eq!(f.state.light(&docs), Some(0.0));
         assert_eq!(hit_names(&f), ["Music"]);
+        // A drop holding a match deeper in lights too, more softly.
+        f.state.search = None;
+        type_in(&mut f, "notes", now);
+        assert_eq!(f.state.light(&docs), Some(HOLDS));
+        assert_eq!(f.state.light(&music), Some(0.0));
     }
 
     #[test]

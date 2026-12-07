@@ -27,7 +27,7 @@ mod apps;
 mod extras;
 mod picker;
 pub use apps::{AppBusy, Question, Reply};
-pub use extras::{HITS, Hit, OpenWith, PEEK_LINE, PeekView, Search, With};
+pub use extras::{HITS, HOLDS, Hit, OpenWith, PEEK_LINE, PeekView, Search, With};
 pub use picker::{Control, Picking};
 
 /// How long zooming in or out takes.
