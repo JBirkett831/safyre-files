@@ -1,0 +1,15 @@
+[package]
+name = "safyre-files"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Safyre's drop file manager"
+
+[dependencies]
+
+[dev-dependencies]
+tempfile = "3"
+filetime = "0.2"
+
+[lints.rust]
+unsafe_code = "deny"
