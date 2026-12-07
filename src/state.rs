@@ -1479,6 +1479,7 @@ mod tests {
             born: SystemTime::UNIX_EPOCH,
             terminal: false,
             flatpak: None,
+            mime: vec![],
         }
     }
 

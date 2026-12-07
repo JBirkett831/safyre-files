@@ -593,6 +593,7 @@ mod tests {
             born: SystemTime::UNIX_EPOCH,
             terminal: false,
             flatpak: flatpak.map(String::from),
+            mime: vec![],
         }
     }
 

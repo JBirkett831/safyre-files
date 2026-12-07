@@ -21,6 +21,8 @@ pub struct App {
     pub terminal: bool,
     /// A Flatpak's app id (`X-Flatpak=`).
     pub flatpak: Option<String>,
+    /// The file types it opens (`MimeType=`).
+    pub mime: Vec<String>,
 }
 
 /// The terminal that terminal apps run in.
@@ -228,14 +230,83 @@ fn parse(id: &str, file: &Path) -> Option<App> {
         born,
         terminal,
         flatpak: keys.get("X-Flatpak").filter(|f| !f.is_empty()).cloned(),
+        mime: keys
+            .get("MimeType")
+            .map(|m| {
+                m.split(';')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 
-/// The program and arguments for an `Exec=` line, with field codes
-/// (`%f`, `%u`, …) dropped and quoting undone. `None` if empty.
-pub fn exec_command(exec: &str) -> Option<(String, Vec<String>)> {
-    // Split into arguments: double quotes group, and inside them a
-    // backslash escapes the next character.
+/// The program and arguments for an `Exec=` line opening `file`: `%f`/`%F`
+/// become the file's path and `%u`/`%U` its `file://` URI, each one whole
+/// argument (never through a shell); other field codes are dropped. With no
+/// file code the path goes last (as GLib does). `None` if empty.
+pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
+    let path = file.to_string_lossy().into_owned();
+    let uri = file_uri(file);
+    let mut used = false;
+    let mut args = Vec::new();
+    for arg in exec_words(exec) {
+        let mut out = String::new();
+        let mut chars = arg.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '%' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some(code @ ('f' | 'F' | 'u' | 'U')) if !used => {
+                    used = true;
+                    out.push_str(if matches!(code, 'f' | 'F') {
+                        &path
+                    } else {
+                        &uri
+                    });
+                }
+                // Other codes (and a second file code) are dropped.
+                _ => {}
+            }
+        }
+        // A whole-argument code that was dropped leaves no argument.
+        if !out.is_empty() || !arg.starts_with('%') || arg.starts_with("%%") {
+            args.push(out);
+        }
+    }
+    if args.is_empty() {
+        return None;
+    }
+    if !used {
+        args.push(path);
+    }
+    let program = args.remove(0);
+    Some((program, args))
+}
+
+/// `file://` and the path, every byte but unreserved ones and `/`
+/// percent-encoded.
+pub fn file_uri(file: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut s = String::from("file://");
+    for &b in file.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            s.push(b as char);
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
+/// An `Exec=` line split into arguments: double quotes group, and inside
+/// them a backslash escapes the next character.
+fn exec_words(exec: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
@@ -267,6 +338,13 @@ pub fn exec_command(exec: &str) -> Option<(String, Vec<String>)> {
     if in_arg {
         args.push(cur);
     }
+    args
+}
+
+/// The program and arguments for an `Exec=` line, with field codes
+/// (`%f`, `%u`, …) dropped and quoting undone. `None` if empty.
+pub fn exec_command(exec: &str) -> Option<(String, Vec<String>)> {
+    let args = exec_words(exec);
     // Field codes: a whole-argument code is dropped; "%%" is a percent.
     const CODES: &[&str] = &[
         "%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m",
@@ -339,6 +417,7 @@ mod tests {
             born: SystemTime::now(),
             terminal: false,
             flatpak: None,
+            mime: vec![],
         }
     }
 
@@ -605,5 +684,67 @@ mod tests {
         fs::write(&icon, "").unwrap();
         assert_eq!(find_icon(icon.to_str().unwrap()), Some(icon));
         assert_eq!(find_icon("/nope/missing.png"), None);
+    }
+
+    #[test]
+    fn parses_mime_types() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "eog.desktop",
+            "[Desktop Entry]\nType=Application\nName=Image Viewer\nExec=eog %U\nMimeType=image/png;image/jpeg;;\n",
+        );
+        let apps = load_apps(&[d.path().to_path_buf()]);
+        assert_eq!(apps[0].mime, ["image/png", "image/jpeg"]);
+    }
+
+    #[test]
+    fn exec_with_fills_field_codes() {
+        let f = Path::new("/h/My Photos/a b.png");
+        assert_eq!(
+            exec_with("eog %U", f),
+            Some(("eog".into(), vec!["file:///h/My%20Photos/a%20b.png".into()]))
+        );
+        assert_eq!(
+            exec_with("gimp --new %f %i", f),
+            Some((
+                "gimp".into(),
+                vec!["--new".into(), "/h/My Photos/a b.png".into()]
+            ))
+        );
+        assert_eq!(
+            exec_with("\"/opt/x y/run\" --file=%f", f),
+            Some((
+                "/opt/x y/run".into(),
+                vec!["--file=/h/My Photos/a b.png".into()]
+            ))
+        );
+        // Only one file: the second code is dropped.
+        assert_eq!(
+            exec_with("cmp %f %f", f),
+            Some(("cmp".into(), vec!["/h/My Photos/a b.png".into()]))
+        );
+    }
+
+    #[test]
+    fn exec_with_appends_when_no_code() {
+        assert_eq!(
+            exec_with("mousepad", Path::new("/h/a.txt")),
+            Some(("mousepad".into(), vec!["/h/a.txt".into()]))
+        );
+        assert_eq!(exec_with("", Path::new("/h/a.txt")), None);
+    }
+
+    #[test]
+    fn exec_with_keeps_odd_names_whole() {
+        let f = Path::new("/h/$(rm -rf ~); \"x\" %f\n.txt");
+        let (p, args) = exec_with("ed %f", f).unwrap();
+        assert_eq!(p, "ed");
+        assert_eq!(args, ["/h/$(rm -rf ~); \"x\" %f\n.txt"]);
+        let (_, args) = exec_with("ed %u", f).unwrap();
+        assert_eq!(
+            args,
+            ["file:///h/%24%28rm%20-rf%20~%29%3B%20%22x%22%20%25f%0A.txt"]
+        );
     }
 }

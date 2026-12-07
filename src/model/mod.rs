@@ -6,6 +6,7 @@ pub mod groups;
 pub mod install;
 pub mod layout;
 pub mod mime;
+pub mod openwith;
 pub mod ops;
 pub mod place;
 pub mod recent;
