@@ -472,3 +472,18 @@ fn two_requests_at_once() {
     got.sort();
     assert_eq!(got, ["file:///h/one", "file:///h/two"]);
 }
+
+#[test]
+fn data_files_name_the_service() {
+    let portal = include_str!("../data/safyre.portal");
+    assert!(portal.lines().any(|l| l == format!("DBusName={BUS_NAME}")));
+    assert!(portal.contains("Interfaces=org.freedesktop.impl.portal.FileChooser;"));
+    assert!(portal.lines().any(|l| l == "UseIn=meniscus"));
+    let service = include_str!("../data/org.freedesktop.impl.portal.desktop.safyre.service");
+    assert!(service.lines().any(|l| l == format!("Name={BUS_NAME}")));
+    assert!(
+        service
+            .lines()
+            .any(|l| l == "Exec=/usr/bin/safyre-files --portal")
+    );
+}

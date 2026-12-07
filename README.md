@@ -18,6 +18,17 @@ Design: `docs/` in safyre-os, `specs/2026-12-07-safyre-files-design.md`.
 - Backspace / Esc: one folder out; Ctrl+H: show hidden files
 - scroll: more of a big folder
 
+## The picker
+
+Safyre Files is also the system Open / Save / Choose-folder picker in the
+meniscus session: `safyre-files --portal` is an
+`org.freedesktop.impl.portal.FileChooser` backend on the session bus (started
+by D-Bus from `data/org.freedesktop.impl.portal.desktop.safyre.service`;
+`data/safyre.portal` tells xdg-desktop-portal about it). Each request opens a
+picker drop (`safyre-files --pick`, request on stdin, answer on stdout).
+Open and Choose folder start on Recent; Save starts in Downloads, or in
+`~/Applications` for installers, with the name ready to type.
+
 ## Build
 
     cargo build --release
