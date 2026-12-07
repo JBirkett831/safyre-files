@@ -356,3 +356,12 @@ fn spawn(program: &str, args: &[String]) {
         Err(e) => eprintln!("safyre-files: can't start {program}: {e}"),
     }
 }
+
+/// `safyre-files --pick`: the picker window (not drawn yet: cancels).
+pub fn run_picker() -> anyhow::Result<()> {
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+    crate::portal::pick::Pick::decode(&text).map_err(anyhow::Error::msg)?;
+    print!("{}", crate::portal::pick::Answer::Cancelled.encode());
+    Ok(())
+}
