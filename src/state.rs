@@ -20,7 +20,7 @@ use crate::{
         tree::{Kind, list_dir, peek_names},
     },
     portal::pick::Answer,
-    worker::Report,
+    worker::{AppJob, Report},
 };
 
 mod apps;
@@ -117,6 +117,12 @@ pub enum Action {
     GoTo,
     /// Remove the carried drops of Applications (apps stay).
     RemoveDrop,
+    /// Install the one carried installer.
+    Install,
+    /// Uninstall the one carried app (asks first).
+    Uninstall,
+    /// The answer to a question about installing.
+    Reply(Reply),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,6 +136,8 @@ pub enum Effect {
     Copy(String),
     /// The picker is done: answer and close.
     Finish(Answer),
+    /// Install or uninstall (off the window's thread).
+    App(AppJob),
 }
 
 /// Something carried.
@@ -761,6 +769,17 @@ impl State {
         if let Some(effect) = self.picker_action(&a, now) {
             return effect;
         }
+        // A question about installing must be answered first.
+        if self.question.is_some() {
+            return match a {
+                Action::Reply(r) => self.reply(r, now),
+                Action::Escape => {
+                    self.question = None;
+                    Effect::Redraw
+                }
+                _ => Effect::None,
+            };
+        }
         match a {
             // Still zooming: a double-click's second click must not fall
             // into whatever is under the pointer now.
@@ -798,6 +817,13 @@ impl State {
                 let Some(file) = self.at_hand(now).files.get(i).cloned() else {
                     return Effect::None;
                 };
+                // A faint installer in Applications: opening it installs it.
+                if file.dim
+                    && let Some(path) = &file.path
+                    && let Some(kind) = crate::model::install::kind_of(path)
+                {
+                    return self.install(path.clone(), kind);
+                }
                 let effect = if let Some(app) = file.app.and_then(|i| self.apps.get(i)) {
                     let file = app.file.clone();
                     let terminal = app.terminal;
@@ -907,6 +933,12 @@ impl State {
             }
             Action::Control(_) => Effect::None,
             Action::RemoveDrop => self.remove_drops(),
+            Action::Install => match self.installable() {
+                Some((path, kind)) => self.install(path, kind),
+                None => self.say("Pick one installer: an AppImage, .flatpakref or .rpm"),
+            },
+            Action::Uninstall => self.ask_uninstall(),
+            Action::Reply(_) => Effect::None,
             Action::GoTo => {
                 self.bubble = None;
                 self.typing = Some(Typing {
@@ -1149,7 +1181,7 @@ impl State {
     /// The worker reports back.
     pub fn on_report(&mut self, r: Report, now: SystemTime) -> Effect {
         match r {
-            Report::AppProgress(_) | Report::AppDone(_) => {}
+            Report::AppProgress(_) | Report::AppDone(_) => return self.on_app_report(r, now),
             Report::Progress(f) => {
                 if let Some(b) = &mut self.busy {
                     b.progress = f;

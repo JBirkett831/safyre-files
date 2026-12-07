@@ -230,6 +230,20 @@ impl App {
                 self.redraw();
             }
             Effect::Finish(answer) => self.finish(answer),
+            Effect::App(job) => {
+                if let Err(job) = self.worker.app(job) {
+                    let done = crate::worker::AppDone {
+                        job: *job,
+                        result: Err("Couldn't start: nothing was installed".into()),
+                    };
+                    let effect = self.state.on_report(
+                        crate::worker::Report::AppDone(Box::new(done)),
+                        SystemTime::now(),
+                    );
+                    self.apply(effect);
+                }
+                self.redraw();
+            }
             Effect::Copy(text) => {
                 spawn("wl-copy", &["--".into(), text]);
                 self.redraw();
