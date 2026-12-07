@@ -787,7 +787,7 @@ impl State {
     }
 
     fn choose(&mut self, c: Choice) -> Effect {
-        let Some(b) = self.bubble.take() else {
+        let Some(b) = self.bubble.take_if(|b| b.choices.contains(&c)) else {
             return Effect::None;
         };
         let dest = match self.dest(self.location.current()) {
@@ -1970,5 +1970,18 @@ mod tests {
         assert_eq!(out.error, None);
         assert!(f.home.path().join("Downloads/Documents/notes.txt").exists());
         assert!(f.state.selection.is_empty());
+    }
+
+    #[test]
+    fn choose_only_what_the_bubble_offers() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::EmptySpot(1.0, 1.0), now);
+        f.state.on_action(Action::Choose(Choice::AsOneDrop), now);
+        assert!(f.state.typing.is_none());
+        assert_eq!(
+            f.state.on_action(Action::Choose(Choice::CopyHere), now),
+            Effect::None
+        );
     }
 }

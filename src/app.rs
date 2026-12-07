@@ -19,7 +19,7 @@ use winit::{
 use crate::{
     model::{apps, seen::Seen, trash::Trash},
     render::{Renderer, gpu::Gpu},
-    scene::{self, Scene, Target},
+    scene::{self, Menu, Scene, Target},
     state::{Action, Effect, State},
     worker::Worker,
 };
@@ -150,8 +150,63 @@ impl App {
             Target::Folder(i) => self.act(Action::Enter(i)),
             Target::Ring(d) => self.act(Action::Ring(d)),
             Target::File(i) if double => {
+                // The first click picked it up: put it back down, then open.
                 self.last_click = None;
+                self.act(Action::PickFile(i));
                 self.act(Action::Open(i));
+            }
+            Target::File(i) => self.act(Action::PickFile(i)),
+            Target::Name(i) => self.act(Action::PickFolder(i)),
+            Target::PutIn(i) => self.act(Action::PutIn(i)),
+            Target::Carried(i) => self.act(Action::Unpick(i)),
+            Target::Menu(m) => self.act(match m {
+                Menu::Rename => Action::Rename,
+                Menu::PutBack => Action::PutBack,
+                Menu::Trash => Action::TrashIt,
+                Menu::CopyPath => Action::CopyPath,
+                Menu::LetGo => Action::LetGo,
+            }),
+            Target::Choice(c) => self.act(Action::Choose(c)),
+            Target::Answer(c) => self.act(Action::Answer(c)),
+            Target::ForAll => self.act(Action::ForAll),
+            Target::Dismiss => self.act(Action::Dismiss),
+            Target::Field | Target::Block => {}
+            Target::Empty => self.act(Action::EmptySpot(self.pointer.0, self.pointer.1)),
+        }
+    }
+
+    fn key(&mut self, event: &winit::event::KeyEvent) {
+        let ctrl = self.mods.control_key();
+        // A name being typed takes the keyboard.
+        if self.state.typing.is_some() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => self.act(Action::Escape),
+                Key::Named(NamedKey::Enter) => self.act(Action::Confirm),
+                Key::Named(NamedKey::Backspace) => self.act(Action::Erase),
+                _ if !ctrl => {
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        self.act(Action::Type(text.to_string()));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let asking = self.state.ask.is_some() || self.state.bubble.is_some();
+        match &event.logical_key {
+            Key::Named(NamedKey::Escape) => self.act(Action::Escape),
+            Key::Named(NamedKey::Backspace) if !asking => self.act(Action::Up),
+            Key::Named(NamedKey::F2) if !asking => self.act(Action::Rename),
+            Key::Named(NamedKey::Delete) if !asking => self.act(Action::TrashIt),
+            Key::Named(NamedKey::Enter) if !asking => {
+                if let Target::File(i) = scene::hit(&self.scene, self.pointer.0, self.pointer.1) {
+                    self.act(Action::Open(i));
+                }
+            }
+            Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => {
+                self.act(Action::ToggleHidden)
             }
             _ => {}
         }
@@ -258,20 +313,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                match &event.logical_key {
-                    Key::Named(NamedKey::Backspace | NamedKey::Escape) => self.act(Action::Up),
-                    Key::Named(NamedKey::Enter) => {
-                        if let Target::File(i) =
-                            scene::hit(&self.scene, self.pointer.0, self.pointer.1)
-                        {
-                            self.act(Action::Open(i));
-                        }
-                    }
-                    Key::Character(c) if self.mods.control_key() && c.eq_ignore_ascii_case("h") => {
-                        self.act(Action::ToggleHidden)
-                    }
-                    _ => {}
-                }
+                self.key(&event);
             }
             _ => {}
         }

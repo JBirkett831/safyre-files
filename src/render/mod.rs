@@ -37,6 +37,7 @@ struct Uniforms {
     strength: Option<glow::UniformLocation>,
     grey: Option<glow::UniformLocation>,
     clip: Option<glow::UniformLocation>,
+    selected: Option<glow::UniformLocation>,
 }
 
 pub struct Renderer {
@@ -107,6 +108,7 @@ impl Renderer {
                 strength: loc("strength"),
                 grey: loc("grey"),
                 clip: loc("clip"),
+                selected: loc("selected"),
             };
             gl.use_program(Some(program));
             gl.uniform_1_i32(loc("tex").as_ref(), 0);
@@ -186,10 +188,11 @@ impl Renderer {
                     h,
                     glow,
                     alpha,
-                    ..
+                    selected,
                 } => {
                     let (hw, hh) = (w / 2.0, h / 2.0);
                     self.set(0, (*x, *y), (hw + 22.0, hh + 22.0), (hw, hh), *glow, *alpha);
+                    self.selected(*selected);
                     self.quad();
                 }
                 Item::Bead {
@@ -199,9 +202,10 @@ impl Renderer {
                     glow,
                     icon,
                     alpha,
-                    ..
+                    selected,
                 } => {
                     self.set(1, (*x, *y), (r + 22.0, r + 22.0), (*r, *r), *glow, *alpha);
+                    self.selected(*selected);
                     self.quad();
                     if let Some(name) = icon
                         && let Some(tex) = self.icon(name)
@@ -212,7 +216,15 @@ impl Renderer {
                         self.quad();
                     }
                 }
-                Item::Pill { .. } | Item::Spot { .. } => {}
+                Item::Pill { x, y, w, h, alpha } => {
+                    let (hw, hh) = (w / 2.0, h / 2.0);
+                    self.set(5, (*x, *y), (hw + 14.0, hh + 14.0), (hw, hh), 0.0, *alpha);
+                    self.quad();
+                }
+                Item::Spot { x, y, r, alpha } => {
+                    self.set(6, (*x, *y), (r + 4.0, r + 4.0), (*r, *r), 0.0, *alpha);
+                    self.quad();
+                }
                 Item::Label {
                     x,
                     y,
@@ -259,6 +271,16 @@ impl Renderer {
             gl.uniform_2_f32(self.u.shape.as_ref(), shape.0, shape.1);
             gl.uniform_1_f32(self.u.glow.as_ref(), glow);
             gl.uniform_1_f32(self.u.alpha.as_ref(), alpha);
+            gl.uniform_1_f32(self.u.selected.as_ref(), 0.0);
+        }
+    }
+
+    /// Mark the next drop or bead as carried (after `set`).
+    fn selected(&self, on: bool) {
+        // SAFETY: context current; location from this program.
+        unsafe {
+            self.gl
+                .uniform_1_f32(self.u.selected.as_ref(), if on { 1.0 } else { 0.0 });
         }
     }
 

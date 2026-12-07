@@ -671,7 +671,7 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         }
         if many {
             let text = format!(
-                "{} for all {}",
+                "{} The same for all {}",
                 if ask.for_all { "●" } else { "○" },
                 ask.left()
             );
@@ -708,6 +708,15 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
             .items
             .push(label(x, y, &shown, UI_SIZE, 1.0, w - 8.0, 0.05, 1.0));
         modal.push((rect(x, y, w, h), Target::Field));
+        let hint = match t.what {
+            Naming::Rename(_) => None,
+            Naming::NewDrop(_) => Some("Name the new drop"),
+            Naming::AsOneDrop(_) => Some("Name the drop to hold them"),
+        };
+        if let Some(hint) = hint {
+            let (_, hy, _) = fit(frame, x, y - h / 2.0 - UI_SIZE, w, UI_SIZE);
+            scene.items.push(ui(x, hy, hint, w, 0.45));
+        }
     } else if let Some(b) = &state.bubble {
         let in_trash = *state.location.current() == Place::Trash;
         let h = ROW * b.choices.len() as f32 + 10.0;
@@ -1253,6 +1262,12 @@ mod tests {
                 .targets
                 .iter()
                 .all(|(_, t)| matches!(t, Target::Field | Target::Dismiss))
+        );
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Label { text, .. } if text == "Name the new drop"))
         );
     }
 

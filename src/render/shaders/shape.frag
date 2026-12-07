@@ -9,7 +9,7 @@ in vec2 v_uv;
 in vec2 v_pos;            // logical px, origin top left
 out vec4 frag;
 
-uniform int kind;        // 0 drop, 1 bead, 2 ring, 3 text, 4 icon
+uniform int kind;        // 0 drop, 1 bead, 2 ring, 3 text, 4 icon, 5 pill, 6 put-in spot
 uniform vec2 shape;      // half-size of the shape (logical px)
 uniform float px;        // one physical pixel in logical px
 uniform float glow;      // 0..1: how new it is
@@ -17,6 +17,7 @@ uniform float pulse;     // 0.8..1.2: the glow breathing
 uniform float alpha;
 uniform float strength;  // rings: how strong the line is
 uniform float grey;      // text colour
+uniform float selected;  // drops and beads: 1 when carried (a dark ring)
 uniform sampler2D tex;
 uniform vec4 clip;       // centre and radii of an oval to cut off at (rx 0: none)
 
@@ -34,6 +35,11 @@ float ell(vec2 p, vec2 r) {
 // The soft grey halo of something new, outside its edge.
 float halo(float d) {
     return glow * pulse * 0.24 * (1.0 - smoothstep(0.0, 18.0, d)) * step(0.0, d);
+}
+
+// The dark ring around something carried, just outside its edge.
+float picked(float d) {
+    return selected * 0.72 * (1.0 - smoothstep(0.85, 0.85 + px, abs(d - 3.0)));
 }
 
 const vec2 FAR = vec2(0.5446, 0.8387); // normalize(0.55, 0.85)
@@ -59,7 +65,7 @@ vec4 drop(vec2 p) {
     shade *= 1.0 - line;
 
     vec4 body = vec4(vec3(clamp(shade, 0.0, 1.0)), 1.0) * cover;
-    vec4 under = vec4(0.0, 0.0, 0.0, max(shadow, halo(d))) * (1.0 - cover);
+    vec4 under = vec4(0.0, 0.0, 0.0, max(max(shadow, halo(d)), picked(d))) * (1.0 - cover);
     return body + under;
 }
 
@@ -81,8 +87,42 @@ vec4 bead(vec2 p) {
     glass = mix(glass, vec4(1.0), spot * 0.85);
 
     float cover = clamp(0.5 - d / px, 0.0, 1.0);
-    vec4 under = vec4(0.0, 0.0, 0.0, max(shadow, halo(d))) * (1.0 - cover);
+    vec4 under = vec4(0.0, 0.0, 0.0, max(max(shadow, halo(d)), picked(d))) * (1.0 - cover);
     return glass * cover + under;
+}
+
+// Signed distance to a box of half-size b with corners rounded by r.
+float rbox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+// A white backing for bubbles, questions and the cluster.
+vec4 pill(vec2 p) {
+    float r = min(shape.y, 14.0);
+    float d = rbox(p, shape, r);
+    float cover = clamp(0.5 - d / px, 0.0, 1.0);
+    float ds = rbox(p - vec2(0.0, 3.0), shape, r);
+    float shadow = 0.13 * (1.0 - smoothstep(-4.0, 11.0, ds));
+    float edge = 0.20 * (1.0 - smoothstep(0.0, px, -d - 0.5 * px));
+    vec4 body = vec4(vec3(0.995 * (1.0 - edge)), 1.0) * cover;
+    return body + vec4(0.0, 0.0, 0.0, shadow) * (1.0 - cover);
+}
+
+// The "put in" spot: a small white disc, dark rim, a plus.
+vec4 spot(vec2 p) {
+    float r = shape.x;
+    float d = length(p) - r;
+    float cover = clamp(0.5 - d / px, 0.0, 1.0);
+    float rim = 1.0 - smoothstep(0.65, 0.65 + px, abs(d + 0.9));
+    vec2 a = abs(p);
+    float plus = (1.0 - smoothstep(0.6, 0.6 + px, min(a.x, a.y)))
+        * (1.0 - smoothstep(r * 0.5, r * 0.5 + px, max(a.x, a.y)));
+    float dark = max(rim, plus);
+    float ds = length(p - vec2(0.0, 1.5)) - r;
+    float shadow = 0.18 * (1.0 - smoothstep(-1.0, 4.0, ds));
+    return vec4(vec3(1.0 - 0.72 * dark), 1.0) * cover
+        + vec4(0.0, 0.0, 0.0, shadow) * (1.0 - cover);
 }
 
 vec4 ring(vec2 p) {
@@ -100,6 +140,10 @@ void main() {
         c = bead(v_local);
     } else if (kind == 2) {
         c = ring(v_local);
+    } else if (kind == 5) {
+        c = pill(v_local);
+    } else if (kind == 6) {
+        c = spot(v_local);
     } else if (kind == 3) {
         float a = texture(tex, v_uv).a;
         c = vec4(vec3(grey), 1.0) * a;
