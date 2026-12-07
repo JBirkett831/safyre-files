@@ -943,7 +943,9 @@ impl State {
                 // What wasn't moved stays where it was, still carried.
                 if let Some(b) = busy {
                     for p in b.picked {
-                        if out.left.contains(&p.path) && !self.picked(&p.path) {
+                        // (Things inside a carried folder went with it.)
+                        let left = out.left.iter().any(|l| p.path.starts_with(l));
+                        if left && !self.picked(&p.path) {
                             self.selection.push(p);
                         }
                     }
@@ -2019,5 +2021,30 @@ mod tests {
         let now = go_into(&mut f, "Documents", now);
         f.state.on_action(Action::PickFile(0), now);
         assert_eq!(f.state.renamable(), Err(TRASH_FIXED));
+    }
+
+    #[test]
+    fn things_inside_a_left_folder_stay_carried() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let i = folder_index(&mut f, "Documents");
+        f.state.on_action(Action::PickFolder(i), now);
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::Ring(0), now);
+        let now = now + ZOOM_TIME;
+        let i = folder_index(&mut f, "Downloads");
+        let e = f.state.on_action(Action::PutIn(i), now);
+        let Effect::Run(job) = e else { panic!() };
+        assert_eq!(job.items.len(), 1, "notes.txt travels inside Documents");
+        f.state.on_report(
+            Report::Done(crate::model::ops::Outcome {
+                left: vec![job.items[0].src.clone()],
+                error: Some("no".into()),
+                ..Default::default()
+            }),
+            now,
+        );
+        assert_eq!(picked_names(&f), ["Documents", "notes.txt"]);
     }
 }

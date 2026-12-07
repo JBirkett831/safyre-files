@@ -199,7 +199,6 @@ impl App {
             Key::Named(NamedKey::Escape) => self.act(Action::Escape),
             Key::Named(NamedKey::Backspace) if !asking => self.act(Action::Up),
             Key::Named(NamedKey::F2) if !asking => self.act(Action::Rename),
-            Key::Named(NamedKey::Delete) if !asking => self.act(Action::TrashIt),
             Key::Named(NamedKey::Enter) if !asking => {
                 if let Target::File(i) = scene::hit(&self.scene, self.pointer.0, self.pointer.1) {
                     self.act(Action::Open(i));
