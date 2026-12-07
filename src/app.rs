@@ -262,7 +262,11 @@ impl App {
                 }
                 self.redraw();
             }
-            Effect::Index { roots, hidden } => self.worker.index(roots, hidden),
+            Effect::Index { roots, hidden } => {
+                self.worker.index(roots, hidden);
+                // The first letter shows at once, before the names arrive.
+                self.redraw();
+            }
             Effect::Peek(path) => {
                 // A private folder of this user's for a PDF's page.
                 let scratch = std::env::var_os("XDG_RUNTIME_DIR")
