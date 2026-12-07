@@ -323,8 +323,15 @@ pub fn tree_size(p: &Path) -> u64 {
 /// `name` if nothing in `dir` has it, else the first free of
 /// `notes (2).txt`, `notes (3).txt`, … (folders keep their dots).
 pub fn free_name(dir: &Path, name: &OsStr, folder: bool) -> OsString {
+    free_name_among(dir, name, folder, &[])
+}
+
+/// As `free_name`, also avoiding the names in `taken`.
+pub fn free_name_among(dir: &Path, name: &OsStr, folder: bool, taken: &[OsString]) -> OsString {
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    if fs::symlink_metadata(dir.join(name)).is_err() {
+    let free =
+        |c: &OsStr| fs::symlink_metadata(dir.join(c)).is_err() && !taken.iter().any(|t| t == c);
+    if free(name) {
         return name.to_os_string();
     }
     let bytes = name.as_bytes();
@@ -341,7 +348,7 @@ pub fn free_name(dir: &Path, name: &OsStr, folder: bool) -> OsString {
             v.extend_from_slice(ext);
             OsString::from_vec(v)
         })
-        .find(|c| fs::symlink_metadata(dir.join(c)).is_err())
+        .find(|c| free(c))
         .expect("some number is free")
 }
 

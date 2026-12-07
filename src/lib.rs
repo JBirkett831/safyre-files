@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod model;
+pub mod portal;
 pub mod render;
 pub mod scene;
 pub mod state;

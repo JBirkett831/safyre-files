@@ -288,7 +288,7 @@ fn parse_info(bytes: &[u8]) -> Option<(PathBuf, SystemTime)> {
     Some((path?, when?))
 }
 
-fn encode(s: &OsStr) -> String {
+pub(crate) fn encode(s: &OsStr) -> String {
     let mut out = String::new();
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
@@ -300,7 +300,7 @@ fn encode(s: &OsStr) -> String {
     out
 }
 
-fn decode(s: &str) -> Option<OsString> {
+pub(crate) fn decode(s: &str) -> Option<OsString> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
