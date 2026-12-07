@@ -570,6 +570,9 @@ impl ApplicationHandler<Wake> for App {
                 self.act(Action::Scroll(dy));
             }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            // Holding Space would open and close Peek over and over.
+            WindowEvent::KeyboardInput { event, .. }
+                if event.repeat && event.logical_key == Key::Named(NamedKey::Space) => {}
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.key(&event);
             }

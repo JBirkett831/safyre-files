@@ -77,11 +77,22 @@ fn nothing(why: &str) -> Peek {
 }
 
 fn look(path: &Path, runner: &dyn Runner, scratch: &Path) -> Peek {
-    use std::os::unix::fs::OpenOptionsExt;
-    // Non-blocking: a named pipe must never hang the window.
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    const NOT_A_FILE: &str = "Peek looks inside files only";
+    // Only regular files are opened at all: opening a device can do
+    // things (reset a board on a serial port, rewind a tape).
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => {}
+        Ok(_) => return nothing(NOT_A_FILE),
+        Err(_) => return nothing(UNREADABLE),
+    }
+    let before = std::fs::metadata(path).ok();
+    // Non-blocking and no terminal taken over, in case it was swapped
+    // for something else since; then checked to be what was looked at.
+    let flags = rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::NOCTTY;
     let Ok(mut file) = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .custom_flags(flags.bits() as i32)
         .open(path)
     else {
         return nothing(UNREADABLE);
@@ -89,8 +100,9 @@ fn look(path: &Path, runner: &dyn Runner, scratch: &Path) -> Peek {
     let Ok(meta) = file.metadata() else {
         return nothing(UNREADABLE);
     };
-    if !meta.is_file() {
-        return nothing("Peek looks inside files only");
+    let same = before.is_some_and(|b| b.dev() == meta.dev() && b.ino() == meta.ino());
+    if !meta.is_file() || !same {
+        return nothing(NOT_A_FILE);
     }
     let mut head = Vec::new();
     if (&mut file).take(24).read_to_end(&mut head).is_err() {

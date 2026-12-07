@@ -135,7 +135,14 @@ pub fn set_default(file: &Path, mime: &str, id: &str) -> std::io::Result<()> {
         ));
     }
     // A linked file (dotfiles kept elsewhere) is written where it lives.
+    // A link to nowhere isn't replaced by a file.
     let real = std::fs::canonicalize(file);
+    if real.is_err() && std::fs::symlink_metadata(file).is_ok_and(|m| m.is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "mimeapps.list links to nothing",
+        ));
+    }
     let file = real.as_deref().unwrap_or(file);
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
@@ -359,6 +366,20 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&real).unwrap(),
             "[Default Applications]\nimage/png=gimp.desktop;\n"
+        );
+    }
+
+    #[test]
+    fn a_dangling_link_is_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let link = d.path().join("mimeapps.list");
+        std::os::unix::fs::symlink(d.path().join("gone/mimeapps.list"), &link).unwrap();
+        assert!(set_default(&link, "image/png", "gimp.desktop").is_err());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
 }

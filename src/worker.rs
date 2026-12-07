@@ -91,6 +91,9 @@ pub struct Worker {
     out: Sender<Report>,
     wake: Wake,
     runner: Arc<dyn Runner>,
+    /// Peeks: one at a time, and the number of the newest asked for.
+    peek_one: Arc<Mutex<()>>,
+    peek_latest: Arc<std::sync::atomic::AtomicU64>,
     /// Set when the window closes: the running copy stops at its next
     /// chunk and removes its partial.
     stop: Stop,
@@ -170,6 +173,8 @@ impl Worker {
             out: app_out,
             wake: app_wake,
             runner,
+            peek_one: Arc::default(),
+            peek_latest: Arc::default(),
             stop: Stop::default(),
             thread,
         }
@@ -247,9 +252,18 @@ impl Worker {
     /// a few seconds). `scratch`: a private folder for a PDF's page.
     pub fn peek(&self, path: PathBuf, scratch: PathBuf) {
         let (out, wake, runner) = (self.out.clone(), self.wake.clone(), self.runner.clone());
+        // One picture decoded at a time (each can take hundreds of MB):
+        // a peek asked for while another is read waits, and is dropped
+        // if a newer one was asked for meanwhile.
+        let (one, latest) = (self.peek_one.clone(), self.peek_latest.clone());
+        let me = latest.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let spawned = std::thread::Builder::new()
             .name("safyre-files-peek".into())
             .spawn(move || {
+                let _one = one.lock();
+                if latest.load(std::sync::atomic::Ordering::SeqCst) != me {
+                    return;
+                }
                 let peek = crate::model::peek::peek(&path, &*runner, &scratch);
                 let _ = out.send(Report::Peeked { path, peek });
                 if let Ok(w) = wake.lock() {
