@@ -292,7 +292,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
         ry: iry * 0.84,
     };
     let scroll = state.scroll;
-    let contents = state.contents(now).clone();
+    let contents = state.shown(now);
     let (nf, nb) = (contents.folders.len(), contents.files.len());
     let lay = layout(nf, nb, area, scroll);
     state.scroll = scroll.min((lay.content_height - lay.view_height).max(0.0));

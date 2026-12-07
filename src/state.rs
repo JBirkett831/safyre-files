@@ -227,6 +227,8 @@ pub struct State {
     pub message: Option<String>,
     pub busy: Option<Busy>,
     cache: Option<Cached>,
+    /// What the last frame showed: clicks name items by their place in it.
+    drawn: Option<(Place, Contents)>,
     /// The disk may have changed: check before using the cache.
     stale: bool,
     /// How many times a place was listed (for tests).
@@ -272,6 +274,7 @@ impl State {
             message: None,
             busy: None,
             cache: None,
+            drawn: None,
             stale: false,
             lists: 0,
         }
@@ -316,6 +319,21 @@ impl State {
             });
         }
         &self.cache.as_ref().expect("just filled").contents
+    }
+
+    /// The contents to draw now; clicks will be read against them.
+    pub fn shown(&mut self, now: SystemTime) -> Contents {
+        let c = self.contents(now).clone();
+        self.drawn = Some((self.location.current().clone(), c.clone()));
+        c
+    }
+
+    /// What clicks refer to: what was drawn here, else a fresh listing.
+    fn at_hand(&mut self, now: SystemTime) -> Contents {
+        match &self.drawn {
+            Some((place, c)) if place == self.location.current() => c.clone(),
+            _ => self.contents(now).clone(),
+        }
     }
 
     fn list(&self, place: &Place, now: SystemTime) -> Contents {
@@ -609,7 +627,7 @@ impl State {
             Action::Enter(_) | Action::Ring(_) if self.zoom_progress(now) < 1.0 => Effect::None,
             Action::Enter(i) => {
                 let Some(place) = self
-                    .contents(now)
+                    .at_hand(now)
                     .folders
                     .get(i)
                     .and_then(|f| f.place.clone())
@@ -637,7 +655,7 @@ impl State {
                 }
             }
             Action::Open(i) => {
-                let Some(file) = self.contents(now).files.get(i).cloned() else {
+                let Some(file) = self.at_hand(now).files.get(i).cloned() else {
                     return Effect::None;
                 };
                 let effect = if let Some(app) = file.app.and_then(|i| self.apps.get(i)) {
@@ -672,11 +690,11 @@ impl State {
                 Effect::Redraw
             }
             Action::PickFolder(i) => {
-                let s = self.contents(now).folders.get(i).cloned();
+                let s = self.at_hand(now).folders.get(i).cloned();
                 self.toggle(s)
             }
             Action::PickFile(i) => {
-                let s = self.contents(now).files.get(i).cloned();
+                let s = self.at_hand(now).files.get(i).cloned();
                 self.toggle(s)
             }
             Action::Unpick(i) => {
@@ -693,7 +711,7 @@ impl State {
             Action::EmptySpot(x, y) => self.empty_spot(x, y),
             Action::Choose(c) => self.choose(c),
             Action::PutIn(i) => {
-                let Some(f) = self.contents(now).folders.get(i).cloned() else {
+                let Some(f) = self.at_hand(now).folders.get(i).cloned() else {
                     return Effect::None;
                 };
                 match f.place.as_ref().map(|p| self.dest(p)) {
@@ -2046,5 +2064,28 @@ mod tests {
             now,
         );
         assert_eq!(picked_names(&f), ["Documents", "notes.txt"]);
+    }
+
+    #[test]
+    fn clicks_mean_what_was_drawn() {
+        // A refresh or a finished job between drawing and the click must
+        // not shift which item an index means.
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let drawn = f.state.shown(now);
+        assert_eq!(names(&drawn.files), ["todo.txt"]);
+        let i = folder_index(&mut f, "Documents");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(f.home.path().join("a.txt"), "").unwrap();
+        fs::create_dir(f.home.path().join("AAA")).unwrap();
+        f.state.refresh();
+        f.state.on_report(Report::Done(Default::default()), now);
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::PickFolder(i), now);
+        assert_eq!(picked_names(&f), ["todo.txt", "Documents"]);
+        f.state.on_action(Action::Unpick(1), now);
+        let e = f.state.on_action(Action::PutIn(i), now);
+        let Effect::Run(job) = e else { panic!("{e:?}") };
+        assert_eq!(job.items[0].dir, f.home.path().join("Documents"));
     }
 }
