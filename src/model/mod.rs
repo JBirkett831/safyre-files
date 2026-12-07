@@ -3,5 +3,6 @@
 pub mod glow;
 pub mod layout;
 pub mod place;
+pub mod recent;
 pub mod seen;
 pub mod tree;
