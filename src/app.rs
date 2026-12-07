@@ -178,7 +178,7 @@ impl App {
             Target::Answer(c) => self.act(Action::Answer(c)),
             Target::ForAll => self.act(Action::ForAll),
             Target::Dismiss => self.act(Action::Dismiss),
-            Target::Field | Target::Block => {}
+            Target::Field | Target::Block | Target::Outside => {}
             Target::Empty => self.act(Action::EmptySpot(self.pointer.0, self.pointer.1)),
         }
     }

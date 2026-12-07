@@ -89,6 +89,8 @@ pub enum Target {
     ForAll,
     /// The field being typed in.
     Field,
+    /// Outside the window's oval (meniscus cuts it off): nothing.
+    Outside,
     /// Outside an open bubble or field: closes it.
     Dismiss,
     /// Outside a question that must be answered: nothing.
@@ -169,6 +171,8 @@ pub struct Scene {
     pub animating: bool,
     /// Files and folders outside this oval are cut off, so can't be clicked.
     pub clip: Option<Oval>,
+    /// The window's oval: clicks outside it are `Outside`.
+    pub frame: Option<Oval>,
 }
 
 /// The window's oval is shrunk by this, leaving room for meniscus's ring.
@@ -459,6 +463,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
         rx: frx,
         ry: fry,
     };
+    scene.frame = Some(frame);
     overlays(state, &mut scene, frame, rename_at);
     scene
 }
@@ -493,27 +498,25 @@ fn box_inside(o: Oval, x: f32, y: f32, w: f32, h: f32) -> bool {
         .all(|(sx, sy)| snug.contains(x + sx * w / 2.0, y + sy * h / 2.0))
 }
 
-/// Move a box toward the oval's middle until it fits; shrink it if even the
-/// middle is too small. Returns its centre and width.
-fn fit(o: Oval, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32) {
+/// Move a box toward the oval's middle until it fits, narrowing it if even
+/// the middle is too small. Its centre and width, or None if nothing fits.
+fn fit(o: Oval, x: f32, y: f32, w: f32, h: f32) -> Option<(f32, f32, f32)> {
     let mut w = w.min(o.rx * 2.0 * SNUG * 0.9);
-    loop {
+    while w >= 24.0 {
         for k in 0..=20 {
             let t = 1.0 - k as f32 / 20.0;
             let (px, py) = (o.cx + (x - o.cx) * t, o.cy + (y - o.cy) * t);
             if box_inside(o, px, py, w, h) {
-                return (px, py, w);
+                return Some((px, py, w));
             }
-        }
-        if w < 40.0 {
-            return (o.cx, o.cy, w);
         }
         w *= 0.85;
     }
+    None
 }
 
 /// The lowest spot (centred across) where a `w`×`h` box fits.
-fn fit_low(o: Oval, w: f32, h: f32) -> (f32, f32, f32) {
+fn fit_low(o: Oval, w: f32, h: f32) -> Option<(f32, f32, f32)> {
     let (rx, ry) = (o.rx * SNUG, o.ry * SNUG);
     let w = w.min(rx * 2.0 * 0.9);
     let t = (w / 2.0 / rx).min(1.0);
@@ -538,11 +541,16 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
 
     // The cluster: what is carried, at the bottom of the oval.
     let carried = &state.selection;
-    if !carried.is_empty() || state.busy.is_some() {
+    let rows = if carried.is_empty() { 1.0 } else { 2.0 };
+    let ph = ROW * rows + 8.0;
+    let low = if !carried.is_empty() || state.busy.is_some() {
+        // Too small a window: no cluster (Esc still lets go).
+        fit_low(frame, 330.0, ph)
+    } else {
+        None
+    };
+    if let Some((px, py, pw)) = low {
         let menu = menu(state);
-        let rows = if carried.is_empty() { 1.0 } else { 2.0 };
-        let (px, py, pw) = fit_low(frame, 330.0, ROW * rows + 8.0);
-        let ph = ROW * rows + 8.0;
         scene.items.push(Item::Pill {
             x: px,
             y: py,
@@ -565,10 +573,16 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
                 format!("{text} · {busy}")
             };
         }
-        let shown = carried.len().min(5);
+        // As many beads as fit beside some of the text.
         let pitch = 16.0;
+        let room = pw - 24.0;
+        let full = text_w(&text, UI_SIZE);
+        let mut shown = carried.len().min(5);
+        while shown > 0 && shown as f32 * pitch + 8.0 + full.min(40.0) > room {
+            shown -= 1;
+        }
         let beads_w = shown as f32 * pitch;
-        let tw = text_w(&text, UI_SIZE).min(pw - beads_w - 24.0);
+        let tw = full.min(room - beads_w - 8.0).max(0.0);
         let left = px - (beads_w + 8.0 + tw) / 2.0;
         for (i, _) in carried.iter().take(shown).enumerate() {
             let bx = left + pitch * (i as f32 + 0.5);
@@ -608,20 +622,21 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     // A note, just above the cluster.
     if let Some(msg) = &state.message {
         let w = text_w(msg, UI_SIZE) + 28.0;
-        let (low_x, low_y, low_w) = fit_low(frame, w, ROW);
-        let (mx, my, mw) = if top_of_low < frame.cy + frame.ry * SNUG {
+        let spot = if top_of_low < frame.cy + frame.ry * SNUG {
             fit(frame, frame.cx, top_of_low - ROW / 2.0 - 6.0, w, ROW)
         } else {
-            (low_x, low_y, low_w)
+            fit_low(frame, w, ROW)
         };
-        scene.items.push(Item::Pill {
-            x: mx,
-            y: my,
-            w: mw,
-            h: ROW,
-            alpha: 1.0,
-        });
-        scene.items.push(ui(mx, my, msg, mw - 16.0, 0.2));
+        if let Some((mx, my, mw)) = spot {
+            scene.items.push(Item::Pill {
+                x: mx,
+                y: my,
+                w: mw,
+                h: ROW,
+                alpha: 1.0,
+            });
+            scene.items.push(ui(mx, my, msg, mw - 16.0, 0.2));
+        }
     }
 
     // Whatever is open on top takes the clicks.
@@ -641,7 +656,10 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         } else {
             ROW * 2.0 + 16.0
         };
-        let (x, y, w) = fit(frame, frame.cx, frame.cy, 340.0, h);
+        // A question must stay answerable: in a window too small for it,
+        // it sits in the middle anyway.
+        let (x, y, w) =
+            fit(frame, frame.cx, frame.cy, 340.0, h).unwrap_or((frame.cx, frame.cy, 200.0));
         scene.items.push(Item::Pill {
             x,
             y,
@@ -689,7 +707,7 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
             (None, None) => (frame.cx, frame.cy, 180.0),
         };
         let h = ROW + 4.0;
-        let (x, y, w) = fit(frame, fx, fy, fw, h);
+        let (x, y, w) = fit(frame, fx, fy, fw, h).unwrap_or((frame.cx, frame.cy, fw));
         scene.items.push(Item::Pill {
             x,
             y,
@@ -715,14 +733,15 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
             Naming::NewDrop(_) => Some("Name the new drop"),
             Naming::AsOneDrop(_) => Some("Name the drop to hold them"),
         };
-        if let Some(hint) = hint {
-            let (_, hy, _) = fit(frame, x, y - h / 2.0 - UI_SIZE, w, UI_SIZE);
+        if let Some(hint) = hint
+            && let Some((_, hy, _)) = fit(frame, x, y - h / 2.0 - UI_SIZE, w, UI_SIZE)
+        {
             scene.items.push(ui(x, hy, hint, w, 0.45));
         }
     } else if let Some(b) = &state.bubble {
         let in_trash = *state.location.current() == Place::Trash;
         let h = ROW * b.choices.len() as f32 + 10.0;
-        let (x, y, w) = fit(frame, b.x, b.y, 140.0, h);
+        let (x, y, w) = fit(frame, b.x, b.y, 140.0, h).unwrap_or((frame.cx, frame.cy, 140.0));
         scene.items.push(Item::Pill {
             x,
             y,
@@ -777,7 +796,13 @@ pub fn hit(scene: &Scene, x: f32, y: f32) -> Target {
                 ))
         })
         .find(|(a, _)| a.contains(x, y))
-        .map_or(Target::Empty, |(_, t)| *t)
+        .map_or_else(
+            || match scene.frame {
+                Some(o) if !o.contains(x, y) => Target::Outside,
+                _ => Target::Empty,
+            },
+            |(_, t)| *t,
+        )
 }
 
 #[cfg(test)]
@@ -828,7 +853,7 @@ mod tests {
             .collect();
         assert_eq!(drops.len(), 4);
         assert_eq!(hit(&scene, drops[2].0, drops[2].1), Target::Folder(2));
-        assert_eq!(hit(&scene, 4.0, 4.0), Target::Empty);
+        assert_eq!(hit(&scene, 4.0, 4.0), Target::Outside);
     }
 
     #[test]
@@ -1357,5 +1382,43 @@ mod tests {
             answers,
             [Target::Answer(Clash::KeepBoth), Target::Answer(Clash::Skip)]
         );
+    }
+
+    #[test]
+    fn corner_clicks_are_outside() {
+        // meniscus clips the window to an oval: a corner isn't an empty spot.
+        let d = home();
+        let mut s = state(d.path());
+        let scene = build(&mut s, W, H, settled());
+        assert_eq!(hit(&scene, 2.0, 2.0), Target::Outside);
+        assert_eq!(hit(&scene, W * 0.2, H / 2.0), Target::Empty);
+    }
+
+    #[test]
+    fn tiny_windows_keep_overlays_inside() {
+        let d = home();
+        for i in 0..8 {
+            fs::write(d.path().join(format!("f{i}")), "").unwrap();
+        }
+        let mut s = state(d.path());
+        for i in 0..8 {
+            s.on_action(Action::PickFile(i), settled());
+        }
+        s.message = Some("A note that is rather long for a tiny window".into());
+        for (w, h) in [(160.0, 120.0), (240.0, 200.0), (300.0, 260.0)] {
+            let scene = build(&mut s, w, h, settled());
+            pills_inside(&scene, w, h);
+            // The cluster's beads stay on its pill.
+            let pill = scene.items.iter().find_map(|i| match i {
+                Item::Pill { x, y, w, h, .. } => Some((*x, *y, *w, *h)),
+                _ => None,
+            });
+            for (a, t) in &scene.targets {
+                if let (Target::Carried(_), Some((px, _, pw, _))) = (t, pill) {
+                    let (cx, _) = centre(a);
+                    assert!((cx - px).abs() <= pw / 2.0, "{w}x{h}");
+                }
+            }
+        }
     }
 }
