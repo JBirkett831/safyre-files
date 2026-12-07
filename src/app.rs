@@ -53,13 +53,15 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
         eprintln!("safyre-files: can't save the app list: {e}");
     }
     let trash = Trash::new(Trash::default_root());
-    let state = State::new(
+    let mut state = State::new(
         start,
-        home,
+        home.clone(),
         Seen::load(&Seen::default_path()),
         app_list,
         trash.clone(),
     );
+    state.set_install_paths(crate::model::install::Paths::from_env(&home));
+    state.apps_source = Some((apps::app_dirs(), apps::Known::default_path()));
     run_window(state, "Files", Some(trash), None).map(|_| ())
 }
 
@@ -272,6 +274,9 @@ impl App {
             Target::PutIn(i) => self.act(Action::PutIn(i)),
             Target::Carried(i) => self.act(Action::Unpick(i)),
             Target::Menu(m) => self.act(match m {
+                Menu::Install => Action::Install,
+                Menu::Uninstall | Menu::System => Action::Uninstall,
+                Menu::RemoveDrop => Action::RemoveDrop,
                 Menu::Rename => Action::Rename,
                 Menu::PutBack => Action::PutBack,
                 Menu::Trash => Action::TrashIt,
@@ -283,6 +288,7 @@ impl App {
             Target::ForAll => self.act(Action::ForAll),
             Target::Dismiss => self.act(Action::Dismiss),
             Target::Control(c) => self.act(Action::Control(c)),
+            Target::Reply(r) => self.act(Action::Reply(r)),
             Target::Hidden => self.act(Action::ToggleHidden),
             Target::Field | Target::Block | Target::Outside => {}
             Target::Empty => self.act(Action::EmptySpot(self.pointer.0, self.pointer.1)),

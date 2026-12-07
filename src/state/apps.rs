@@ -339,6 +339,15 @@ impl State {
         })
     }
 
+    /// Install into (and keep Safyre's config in) these folders.
+    pub fn set_install_paths(&mut self, paths: crate::model::install::Paths) {
+        self.groups = crate::model::groups::Groups::load(&paths.config.join("app-groups.tsv"));
+        self.ledger = crate::model::install::Ledger::load(&paths.ledger());
+        self.settings = crate::model::install::Settings::load(&paths.settings());
+        self.install_paths = paths;
+        self.cache = None;
+    }
+
     /// Whether `p` is in the real `~/Applications`.
     pub fn in_installers(&self, p: &Path) -> bool {
         p.parent() == Some(&*self.install_paths.installers)

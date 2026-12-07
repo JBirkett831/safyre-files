@@ -11,7 +11,7 @@ use crate::{
         tree::truncate_label,
     },
     portal::pick::Kind,
-    state::{Choice, Control, Naming, State},
+    state::{Choice, Control, Naming, Reply, State},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,12 +100,19 @@ pub enum Target {
     Control(Control),
     /// Show / hide hidden things.
     Hidden,
+    /// An answer to a question about installing.
+    Reply(Reply),
 }
 
 /// What can be done with what is carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
+    Install,
+    Uninstall,
+    /// Said instead of Uninstall for what Safyre won't remove.
+    System,
     Rename,
+    RemoveDrop,
     PutBack,
     Trash,
     CopyPath,
@@ -115,6 +122,10 @@ pub enum Menu {
 impl Menu {
     pub fn label(self) -> &'static str {
         match self {
+            Menu::Install => "Install",
+            Menu::Uninstall => "Uninstall",
+            Menu::System => "Part of the system",
+            Menu::RemoveDrop => "Remove drop",
             Menu::Rename => "Rename",
             Menu::PutBack => "Put back",
             Menu::Trash => "Trash",
@@ -438,10 +449,10 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
             Slot::Bead => {
                 let j = p.index - nf;
                 let f = &contents.files[j];
-                let icon = f
-                    .app
-                    .and_then(|i| state.apps.get(i))
-                    .and_then(|a| a.icon.clone());
+                let app = f.app.and_then(|i| state.apps.get(i));
+                let icon = app.and_then(|a| a.icon.clone());
+                // A faint bead: an installer that isn't installed.
+                let faint = if f.dim { 0.4 } else { 1.0 };
                 scene.items.push(Item::Bead {
                     x,
                     y: y - 8.0 * scale,
@@ -449,7 +460,15 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     glow: f.glow,
                     icon,
                     selected: state.is_picked(f),
-                    alpha,
+                    alpha: alpha * faint,
+                });
+                // Being installed or uninstalled: how far, on the bead.
+                let busy = state.app_busy.as_ref().filter(|b| {
+                    f.path.as_ref() == Some(&b.path) || app.is_some_and(|a| a.file == b.path)
+                });
+                let busy_text = busy.map(|b| match b.progress {
+                    Some(p) => format!("{} {}%", b.verb, (p * 100.0).round() as u32),
+                    None => format!("{}…", b.verb),
                 });
                 if let Some(Naming::Rename(path)) = state.typing.as_ref().map(|t| &t.what)
                     && f.path.as_ref() == Some(path)
@@ -459,12 +478,17 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                 scene.items.push(label(
                     x,
                     y + 12.0 * scale,
-                    &f.name,
+                    busy_text.as_deref().unwrap_or(&f.name),
                     BEAD_LABEL_SIZE,
                     scale,
                     p.w * scale,
-                    0.33,
-                    alpha,
+                    if busy_text.is_some() { 0.1 } else { 0.33 },
+                    alpha
+                        * if busy_text.is_some() {
+                            1.0
+                        } else {
+                            faint.max(0.6)
+                        },
                 ));
                 scene.targets.push((
                     Area::Rect {
@@ -586,7 +610,9 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     if state.picker.is_some() {
         top_of_low = picker_pill(state, scene, frame);
     }
-    let low = if state.picker.is_none() && (!carried.is_empty() || state.busy.is_some()) {
+    let low = if state.picker.is_none()
+        && (!carried.is_empty() || state.busy.is_some() || state.app_busy.is_some())
+    {
         // Too small a window: no cluster (Esc still lets go).
         fit_low(frame, 330.0, ph)
     } else {
@@ -610,6 +636,17 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         };
         if let Some(b) = &state.busy {
             let busy = format!("{} {}%", b.verb, (b.progress * 100.0).round() as u32);
+            text = if text.is_empty() {
+                busy
+            } else {
+                format!("{text} · {busy}")
+            };
+        }
+        if let Some(b) = &state.app_busy {
+            let busy = match b.progress {
+                Some(p) => format!("{} {}%", b.verb, (p * 100.0).round() as u32),
+                None => format!("{}…", b.verb),
+            };
             text = if text.is_empty() {
                 busy
             } else {
@@ -692,7 +729,28 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         h: frame.ry * 4.0,
     };
     let overwrite = state.picker.as_ref().and_then(|p| p.overwrite.as_ref());
-    if let Some(path) = overwrite {
+    if let Some(q) = &state.question {
+        under = Target::Block;
+        let h = ROW * 2.0 + 16.0;
+        let (x, y, w) =
+            fit(frame, frame.cx, frame.cy, 340.0, h).unwrap_or((frame.cx, frame.cy, 200.0));
+        scene.items.push(Item::Pill {
+            x,
+            y,
+            w,
+            h,
+            alpha: 1.0,
+        });
+        let r1 = y - h / 2.0 + 8.0 + ROW / 2.0;
+        scene.items.push(ui(x, r1, &q.text(), w - 16.0, 0.1));
+        let answers = q.answers();
+        let cell = (w - 16.0) / answers.len() as f32;
+        for (i, (r, text)) in answers.iter().enumerate() {
+            let ax = x - w / 2.0 + 8.0 + cell * (i as f32 + 0.5);
+            scene.items.push(ui(ax, r1 + ROW, text, cell - 4.0, 0.1));
+            modal.push((rect(ax, r1 + ROW, cell, ROW), Target::Reply(*r)));
+        }
+    } else if let Some(path) = overwrite {
         under = Target::Block;
         let h = ROW * 2.0 + 16.0;
         let (x, y, w) =
@@ -936,17 +994,40 @@ fn picker_pill(state: &State, scene: &mut Scene, frame: Oval) -> f32 {
 /// The actions offered for what is carried.
 fn menu(state: &State) -> Vec<Menu> {
     let mut m = Vec::new();
+    if state.installable().is_some() {
+        m.push(Menu::Install);
+    }
+    match state.uninstallable() {
+        Some((_, crate::model::install::Removal::Remove(_))) => m.push(Menu::Uninstall),
+        Some((_, crate::model::install::Removal::System)) => m.push(Menu::System),
+        None => {}
+    }
     if state.renamable().is_ok() {
         m.push(Menu::Rename);
     }
+    if state.selection.iter().any(|p| p.group) {
+        m.push(Menu::RemoveDrop);
+    }
     let in_trash = |p: &std::path::Path| p.starts_with(state.trash.root());
-    if state.selection.iter().any(|p| in_trash(&p.path)) {
+    if state
+        .selection
+        .iter()
+        .any(|p| !p.group && in_trash(&p.path))
+    {
         m.push(Menu::PutBack);
     }
-    if state.selection.iter().any(|p| !p.app && !in_trash(&p.path)) {
+    let things = |p: &&crate::state::Picked| !p.app && !p.group;
+    if state
+        .selection
+        .iter()
+        .filter(things)
+        .any(|p| !in_trash(&p.path))
+    {
         m.push(Menu::Trash);
     }
-    m.push(Menu::CopyPath);
+    if state.selection.iter().any(|p| things(&p)) {
+        m.push(Menu::CopyPath);
+    }
     m.push(Menu::LetGo);
     m
 }
@@ -1765,5 +1846,133 @@ mod tests {
                 .iter()
                 .any(|i| matches!(i, Item::Drop { selected: true, .. }))
         );
+    }
+
+    fn an_app(name: &str) -> crate::model::apps::App {
+        crate::model::apps::App {
+            id: format!("{name}.desktop"),
+            name: name.into(),
+            exec: name.into(),
+            icon: None,
+            file: format!("/usr/share/applications/{name}.desktop").into(),
+            born: SystemTime::UNIX_EPOCH,
+            terminal: false,
+            flatpak: None,
+        }
+    }
+
+    fn menus(scene: &Scene) -> Vec<Menu> {
+        scene
+            .targets
+            .iter()
+            .filter_map(|(_, t)| match t {
+                Target::Menu(m) => Some(*m),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn texts(scene: &Scene) -> Vec<String> {
+        scene
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Label { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn into_apps(s: &mut State) {
+        let i = folder_named(s, "Applications");
+        s.on_action(Action::Enter(i), SystemTime::now());
+    }
+
+    #[test]
+    fn menu_offers_install_uninstall_or_system() {
+        let d = home();
+        fs::write(d.path().join("Krita.AppImage"), "x").unwrap();
+        let mut s = state(d.path());
+        s.apps = vec![an_app("Firefox"), an_app("tree")];
+        s.ledger.add(crate::model::install::Record {
+            kind: crate::model::install::Kind::Rpm,
+            key: "tree".into(),
+            desktops: vec!["tree.desktop".into()],
+            from: Default::default(),
+        });
+        let k = s
+            .contents(settled())
+            .files
+            .iter()
+            .position(|f| f.name == "Krita.AppImage")
+            .unwrap();
+        s.on_action(Action::PickFile(k), settled());
+        let m = menus(&build(&mut s, W, H, settled()));
+        assert_eq!(m[0], Menu::Install);
+        assert!(m.contains(&Menu::Trash) && !m.contains(&Menu::Uninstall));
+        s.on_action(Action::LetGo, settled());
+        into_apps(&mut s);
+        s.on_action(Action::PickFile(0), settled());
+        let m = menus(&build(&mut s, W, H, settled()));
+        assert_eq!(m, [Menu::System, Menu::LetGo], "Firefox");
+        s.on_action(Action::LetGo, settled());
+        s.on_action(Action::PickFile(1), settled());
+        let scene = build(&mut s, W, H, settled());
+        assert_eq!(menus(&scene), [Menu::Uninstall, Menu::LetGo], "tree");
+        assert!(texts(&scene).iter().any(|t| t == "Uninstall"));
+    }
+
+    #[test]
+    fn dim_installer_beads_and_progress_on_the_bead() {
+        let d = home();
+        fs::create_dir_all(d.path().join("Applications")).unwrap();
+        fs::write(d.path().join("Applications/Tool.AppImage"), "x").unwrap();
+        let mut s = state(d.path());
+        s.apps = vec![an_app("Firefox")];
+        into_apps(&mut s);
+        let scene = build(&mut s, W, H, settled());
+        let alphas: Vec<f32> = scene
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Bead { alpha, .. } => Some(*alpha),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(alphas.len(), 2);
+        assert!(alphas[0] > 0.9, "the app: {alphas:?}");
+        assert!(alphas[1] < 0.5, "the installer: {alphas:?}");
+        // Installing it: its bead says how far.
+        s.on_action(Action::Open(1), settled());
+        assert!(texts(&build(&mut s, W, H, settled())).contains(&"Installing…".to_string()));
+        s.on_report(crate::worker::Report::AppProgress(0.4), settled());
+        let t = texts(&build(&mut s, W, H, settled()));
+        assert!(t.contains(&"Installing 40%".to_string()), "{t:?}");
+    }
+
+    #[test]
+    fn install_questions_are_modal_and_inside_oval() {
+        let d = home();
+        let mut s = state(d.path());
+        s.question = Some(crate::state::Question::RemoveInstallers {
+            installer: d.path().join("x.rpm"),
+        });
+        for (w, h) in [(W, H), (420.0, 300.0)] {
+            let scene = build(&mut s, w, h, settled());
+            let replies = targets_of(&scene, |t| matches!(t, Target::Reply(_)));
+            assert_eq!(replies.len(), 2);
+            for (a, t) in &replies {
+                let (x, y) = centre(a);
+                assert!(inside_frame(w, h, x, y));
+                assert_eq!(hit(&scene, x, y), *t);
+            }
+            // Nothing else can be clicked meanwhile.
+            assert_eq!(hit(&scene, 5.0, 5.0), Target::Block);
+            assert!(
+                texts(&scene)
+                    .iter()
+                    .any(|t| t.starts_with("Installed. Throw installers away"))
+            );
+        }
     }
 }
