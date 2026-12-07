@@ -74,6 +74,8 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
         worker,
     };
     el.run_app(&mut app)?;
+    // Closing mid-copy: stop it cleanly rather than leave a partial copy.
+    app.worker.finish();
     match app.error {
         Some(e) => Err(e),
         None => Ok(()),
@@ -129,7 +131,13 @@ impl App {
                 self.redraw();
             }
             Effect::Run(job) => {
-                self.worker.send(job);
+                if let Err(job) = self.worker.send(job) {
+                    let out = crate::worker::not_done(&job, "Couldn't start: nothing was moved");
+                    let effect = self
+                        .state
+                        .on_report(crate::worker::Report::Done(out), SystemTime::now());
+                    self.apply(effect);
+                }
                 self.redraw();
             }
             Effect::Copy(text) => {
