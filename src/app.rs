@@ -17,7 +17,13 @@ use winit::{
 };
 
 use crate::{
-    model::{apps, seen::Seen, trash::Trash},
+    model::{
+        apps,
+        mime::{MimeDb, mime_dirs},
+        seen::Seen,
+        trash::Trash,
+    },
+    portal::pick::{Answer, Kind, Pick},
     render::{Renderer, gpu::Gpu},
     scene::{self, Menu, Scene, Target},
     state::{Action, Effect, State},
@@ -54,13 +60,55 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
         app_list,
         trash.clone(),
     );
+    run_window(state, "Files", Some(trash)).map(|_| ())
+}
+
+/// `safyre-files --pick`: one picker window. The request comes on stdin;
+/// the answer goes to stdout (closing the window cancels).
+pub fn run_picker() -> anyhow::Result<()> {
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+    let pick = Pick::decode(&text).map_err(|e| anyhow::anyhow!("bad request: {e}"))?;
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let title = if pick.title.is_empty() {
+        match pick.kind {
+            Kind::Open => "Open",
+            Kind::Folder => "Choose a folder",
+            Kind::Save | Kind::SaveFiles => "Save",
+        }
+        .to_string()
+    } else {
+        pick.title.clone()
+    };
+    let state = State::picker(
+        pick,
+        home,
+        Seen::load(&Seen::default_path()),
+        Trash::new(Trash::default_root()),
+        MimeDb::load(&mime_dirs()),
+    );
+    let answer = run_window(state, &title, None)?.unwrap_or(Answer::Cancelled);
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    out.write_all(answer.encode().as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Run a window on `state` until it closes; the picker's answer, if any.
+/// `purge`: empty this Trash of old things meanwhile.
+fn run_window(state: State, title: &str, purge: Option<Trash>) -> anyhow::Result<Option<Answer>> {
     let el = EventLoop::<Wake>::with_user_event().build()?;
     let proxy = el.create_proxy();
     let worker = Worker::start(move || {
         let _ = proxy.send_event(Wake);
     });
-    worker.purge(trash);
+    if let Some(trash) = purge {
+        worker.purge(trash);
+    }
     let mut app = App {
+        title: title.to_string(),
+        answer: None,
         state,
         gpu: None,
         renderer: None,
@@ -76,13 +124,19 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
     el.run_app(&mut app)?;
     // Closing mid-copy: stop it cleanly rather than leave a partial copy.
     app.worker.finish();
+    if app.state.picker.is_some() {
+        app.save_seen();
+    }
     match app.error {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => Ok(app.answer),
     }
 }
 
 struct App {
+    title: String,
+    /// The picker is done.
+    answer: Option<Answer>,
     state: State,
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
@@ -140,7 +194,7 @@ impl App {
                 }
                 self.redraw();
             }
-            Effect::Finish(_) => {}
+            Effect::Finish(answer) => self.answer = Some(answer),
             Effect::Copy(text) => {
                 spawn("wl-copy", &["--".into(), text]);
                 self.redraw();
@@ -179,6 +233,7 @@ impl App {
             Target::Answer(c) => self.act(Action::Answer(c)),
             Target::ForAll => self.act(Action::ForAll),
             Target::Dismiss => self.act(Action::Dismiss),
+            Target::Control(c) => self.act(Action::Control(c)),
             Target::Field | Target::Block | Target::Outside => {}
             Target::Empty => self.act(Action::EmptySpot(self.pointer.0, self.pointer.1)),
         }
@@ -186,6 +241,29 @@ impl App {
 
     fn key(&mut self, event: &winit::event::KeyEvent) {
         let ctrl = self.mods.control_key();
+        if let Some(p) = &self.state.picker {
+            // Save: the keyboard is in the name field.
+            let save = p.kind() == Kind::Save;
+            let asking = p.overwrite.is_some();
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => self.act(Action::Escape),
+                Key::Named(NamedKey::Enter) if !asking => self.act(Action::Confirm),
+                Key::Named(NamedKey::Backspace) if save && !asking => self.act(Action::Erase),
+                Key::Named(NamedKey::Backspace) if !save => self.act(Action::Up),
+                Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => {
+                    self.act(Action::ToggleHidden)
+                }
+                _ if save && !ctrl && !asking => {
+                    if let Some(text) = &event.text
+                        && !text.chars().any(char::is_control)
+                    {
+                        self.act(Action::Type(text.to_string()));
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         // A name being typed takes the keyboard.
         if self.state.typing.is_some() {
             match &event.logical_key {
@@ -262,7 +340,7 @@ impl ApplicationHandler<Wake> for App {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Files")
+            .with_title(self.title.clone())
             .with_name("safyre-files", "safyre-files")
             .with_inner_size(LogicalSize::new(960.0, 640.0));
         let made = Gpu::create(el, attrs).and_then(|(gpu, gl)| Ok((gpu, Renderer::new(gl)?)));
@@ -292,7 +370,13 @@ impl ApplicationHandler<Wake> for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         match event {
-            WindowEvent::CloseRequested => el.exit(),
+            // Closing a picker cancels it.
+            WindowEvent::CloseRequested => {
+                if self.state.picker.is_some() && self.answer.is_none() {
+                    self.answer = Some(Answer::Cancelled);
+                }
+                el.exit();
+            }
             WindowEvent::Resized(size) => {
                 if let Some(g) = &self.gpu {
                     g.resize(size.width, size.height);
@@ -328,6 +412,10 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.answer.is_some() {
+            el.exit();
+            return;
+        }
         if self.scene.animating {
             self.redraw();
             el.set_control_flow(ControlFlow::Poll);
@@ -356,13 +444,4 @@ fn spawn(program: &str, args: &[String]) {
         }
         Err(e) => eprintln!("safyre-files: can't start {program}: {e}"),
     }
-}
-
-/// `safyre-files --pick`: the picker window (not drawn yet: cancels).
-pub fn run_picker() -> anyhow::Result<()> {
-    let mut text = String::new();
-    std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
-    crate::portal::pick::Pick::decode(&text).map_err(anyhow::Error::msg)?;
-    print!("{}", crate::portal::pick::Answer::Cancelled.encode());
-    Ok(())
 }

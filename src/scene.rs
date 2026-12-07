@@ -10,7 +10,8 @@ use crate::{
         place::{Place, Ring, visible_rings},
         tree::truncate_label,
     },
-    state::{Choice, Naming, State},
+    portal::pick::Kind,
+    state::{Choice, Control, Naming, State},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +96,8 @@ pub enum Target {
     Dismiss,
     /// Outside a question that must be answered: nothing.
     Block,
+    /// The picker's controls.
+    Control(Control),
 }
 
 /// What can be done with what is carried.
@@ -375,7 +378,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                 {
                     rename_at = Some((x, top, dw.max(150.0)));
                 }
-                if carrying && state.accepts(f) {
+                if carrying && state.picker.is_none() && state.accepts(f) {
                     let (sx, sy, r) = (x, y + dh * 0.5, SPOT_R * scale);
                     scene.items.push(Item::Spot {
                         x: sx,
@@ -543,7 +546,10 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     let carried = &state.selection;
     let rows = if carried.is_empty() { 1.0 } else { 2.0 };
     let ph = ROW * rows + 8.0;
-    let low = if !carried.is_empty() || state.busy.is_some() {
+    if state.picker.is_some() {
+        top_of_low = picker_pill(state, scene, frame);
+    }
+    let low = if state.picker.is_none() && (!carried.is_empty() || state.busy.is_some()) {
         // Too small a window: no cluster (Esc still lets go).
         fit_low(frame, 330.0, ph)
     } else {
@@ -648,7 +654,40 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         w: frame.rx * 4.0,
         h: frame.ry * 4.0,
     };
-    if let Some(ask) = &state.ask {
+    let overwrite = state.picker.as_ref().and_then(|p| p.overwrite.as_ref());
+    if let Some(path) = overwrite {
+        under = Target::Block;
+        let h = ROW * 2.0 + 16.0;
+        let (x, y, w) =
+            fit(frame, frame.cx, frame.cy, 340.0, h).unwrap_or((frame.cx, frame.cy, 200.0));
+        scene.items.push(Item::Pill {
+            x,
+            y,
+            w,
+            h,
+            alpha: 1.0,
+        });
+        let r1 = y - h / 2.0 + 8.0 + ROW / 2.0;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = truncate_label(&name, chars_for(w - 140.0, UI_SIZE));
+        scene.items.push(ui(
+            x,
+            r1,
+            &format!("“{name}” is already there"),
+            w - 16.0,
+            0.1,
+        ));
+        let answers = [(Control::Replace, "Replace it"), (Control::Keep, "Don't")];
+        let cell = (w - 16.0) / answers.len() as f32;
+        for (i, (c, text)) in answers.iter().enumerate() {
+            let ax = x - w / 2.0 + 8.0 + cell * (i as f32 + 0.5);
+            scene.items.push(ui(ax, r1 + ROW, text, cell - 4.0, 0.1));
+            modal.push((rect(ax, r1 + ROW, cell, ROW), Target::Control(*c)));
+        }
+    } else if let Some(ask) = &state.ask {
         under = Target::Block;
         let many = ask.left() > 1;
         let h = if many {
@@ -762,6 +801,95 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     scene.targets.clear();
     scene.targets.push((whole, under));
     scene.targets.extend(modal);
+}
+
+/// The picker's pill at the bottom of the oval: the name field or what is
+/// chosen, then the filter, Cancel and Choose/Save; the app's title above.
+/// Returns the top of what it drew.
+fn picker_pill(state: &State, scene: &mut Scene, frame: Oval) -> f32 {
+    let ui = |x, y, text: &str, max_w, grey| label(x, y, text, UI_SIZE, 1.0, max_w, grey, 1.0);
+    let bottom = frame.cy + frame.ry * SNUG;
+    let Some(p) = &state.picker else {
+        return bottom;
+    };
+    let ph = ROW * 2.0 + 8.0;
+    // The controls must stay reachable: in a tiny window, the middle.
+    let (px, py, pw) = fit_low(frame, 340.0, ph).unwrap_or((frame.cx, frame.cy, 200.0));
+    scene.items.push(Item::Pill {
+        x: px,
+        y: py,
+        w: pw,
+        h: ph,
+        alpha: 1.0,
+    });
+    let row1 = py - ph / 2.0 + 4.0 + ROW / 2.0;
+    let row2 = row1 + ROW;
+    let room = pw - 24.0;
+    match p.kind() {
+        Kind::Save => {
+            let shown = format!("{}|", p.name);
+            let fit_chars = chars_for(room, UI_SIZE);
+            let shown = if shown.chars().count() > fit_chars {
+                let skip = shown.chars().count() - fit_chars + 1;
+                format!("…{}", shown.chars().skip(skip).collect::<String>())
+            } else {
+                shown
+            };
+            scene
+                .items
+                .push(label(px, row1, &shown, UI_SIZE, 1.0, room, 0.05, 1.0));
+            scene
+                .targets
+                .push((rect(px, row1, room, ROW), Target::Field));
+        }
+        kind => {
+            let picked = state.picked_label();
+            let here = state.here_label();
+            let (text, grey) = match kind {
+                Kind::Open if picked.is_empty() => ("Pick a file".to_string(), 0.5),
+                Kind::Folder | Kind::SaveFiles if picked.is_empty() => match here {
+                    Some(h) if kind == Kind::SaveFiles => (format!("Save in {h}"), 0.25),
+                    Some(h) => (format!("This drop: {h}"), 0.25),
+                    None => ("Pick a drop".to_string(), 0.5),
+                },
+                Kind::SaveFiles => (format!("Save in {picked}"), 0.1),
+                _ => (picked, 0.1),
+            };
+            scene.items.push(ui(px, row1, &text, room, grey));
+        }
+    }
+    let mut controls: Vec<(Control, String)> = Vec::new();
+    if let Some(f) = p.filter_name()
+        && p.pick.filters.len() > 1
+    {
+        controls.push((Control::Filter, format!("Show: {f}")));
+    }
+    controls.push((Control::Cancel, "Cancel".into()));
+    controls.push((Control::Accept, p.accept_label()));
+    let cell = (pw - 16.0) / controls.len() as f32;
+    for (i, (c, text)) in controls.iter().enumerate() {
+        let cx = px - pw / 2.0 + 8.0 + cell * (i as f32 + 0.5);
+        let grey = if *c == Control::Accept { 0.0 } else { 0.3 };
+        scene.items.push(ui(cx, row2, text, cell - 4.0, grey));
+        scene
+            .targets
+            .push((rect(cx, row2, cell, ROW), Target::Control(*c)));
+    }
+    let mut top = py - ph / 2.0;
+    // The app's title ("Save Image") just above.
+    if !p.pick.title.is_empty()
+        && let Some((tx, ty, tw)) = fit(
+            frame,
+            frame.cx,
+            top - UI_SIZE,
+            text_w(&p.pick.title, UI_SIZE) + 16.0,
+            UI_SIZE * 1.6,
+        )
+    {
+        scene.items.push(ui(tx, ty, &p.pick.title, tw, 0.4));
+        top = ty - UI_SIZE * 0.8;
+    }
+    top
 }
 
 /// The actions offered for what is carried.
@@ -1420,5 +1548,146 @@ mod tests {
                 }
             }
         }
+    }
+
+    // ---- F3: the picker ----
+
+    fn picker(home: &std::path::Path, kind: Kind, name: &str) -> State {
+        let pick = crate::portal::pick::Pick {
+            kind,
+            title: "Save Image".into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        State::picker(
+            pick,
+            home.to_path_buf(),
+            Seen::default(),
+            crate::model::trash::Trash::new(home.join(".local/share/Trash")),
+            crate::model::mime::MimeDb::default(),
+        )
+    }
+
+    fn labels(scene: &Scene) -> Vec<String> {
+        scene
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Label { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn picker_pill_inside_oval_with_controls() {
+        let d = home();
+        for (w, h) in [(W, H), (420.0, 380.0), (260.0, 200.0)] {
+            for kind in [Kind::Open, Kind::Folder, Kind::Save, Kind::SaveFiles] {
+                let mut s = picker(d.path(), kind, "picture.png");
+                let scene = build(&mut s, w, h, settled());
+                pills_inside(&scene, w, h);
+                let controls = targets_of(&scene, |t| matches!(t, Target::Control(_)));
+                assert_eq!(
+                    controls.len(),
+                    2,
+                    "{kind:?} {w}x{h}: Cancel and Choose/Save"
+                );
+                for (a, t) in &controls {
+                    let (x, y) = centre(a);
+                    assert!(inside_frame(w, h, x, y), "{t:?} {w}x{h}");
+                    assert_eq!(hit(&scene, x, y), *t);
+                }
+            }
+        }
+        let mut s = picker(d.path(), Kind::Save, "picture.png");
+        let l = labels(&build(&mut s, W, H, settled()));
+        assert!(l.contains(&"picture.png|".to_string()), "{l:?}");
+        assert!(l.contains(&"Save".to_string()) && l.contains(&"Cancel".to_string()));
+        assert!(
+            l.contains(&"Save Image".to_string()),
+            "the app's title shows"
+        );
+        let mut s = picker(d.path(), Kind::Open, "");
+        let l = labels(&build(&mut s, W, H, settled()));
+        assert!(l.contains(&"Pick a file".to_string()) && l.contains(&"Choose".to_string()));
+    }
+
+    #[test]
+    fn filter_control_only_with_a_choice_of_filters() {
+        use crate::model::mime::{Filter, Rule};
+        let d = home();
+        let mut s = picker(d.path(), Kind::Open, "");
+        let f = |n: &str| Filter {
+            name: n.into(),
+            rules: vec![Rule::Glob("*".into())],
+        };
+        let p = s.picker.as_mut().unwrap();
+        p.pick.filters = vec![f("Images"), f("All")];
+        p.filter = Some(0);
+        let scene = build(&mut s, W, H, settled());
+        assert_eq!(
+            targets_of(&scene, |t| *t == Target::Control(Control::Filter)).len(),
+            1
+        );
+        assert!(labels(&scene).contains(&"Show: Images".to_string()));
+        s.picker.as_mut().unwrap().pick.filters.pop();
+        let scene = build(&mut s, W, H, settled());
+        assert!(targets_of(&scene, |t| *t == Target::Control(Control::Filter)).is_empty());
+    }
+
+    #[test]
+    fn overwrite_question_is_modal() {
+        let d = home();
+        let mut s = picker(d.path(), Kind::Save, "todo.txt");
+        // No Downloads here: Save opens at Home, where todo.txt is.
+        s.on_action(Action::Confirm, settled());
+        assert!(s.picker.as_ref().unwrap().overwrite.is_some());
+        let scene = build(&mut s, W, H, settled());
+        pills_inside(&scene, W, H);
+        assert!(labels(&scene).contains(&"“todo.txt” is already there".to_string()));
+        let answers = targets_of(&scene, |t| {
+            matches!(t, Target::Control(Control::Replace | Control::Keep))
+        });
+        assert_eq!(answers.len(), 2);
+        // Nothing else takes clicks.
+        assert!(
+            scene
+                .targets
+                .iter()
+                .all(|(_, t)| matches!(t, Target::Block | Target::Control(_)))
+        );
+        assert_eq!(
+            targets_of(&scene, |t| *t == Target::Control(Control::Accept)).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn no_put_in_or_cluster_in_picker() {
+        let d = home();
+        let mut s = picker(d.path(), Kind::Folder, "");
+        s.on_action(Action::Up, settled());
+        s.zoom = None;
+        let i = folder_named(&mut s, "Documents");
+        s.on_action(Action::PickFolder(i), settled());
+        assert_eq!(s.selection.len(), 1);
+        let scene = build(&mut s, W, H, settled());
+        assert!(
+            targets_of(&scene, |t| matches!(
+                t,
+                Target::PutIn(_) | Target::Carried(_) | Target::Menu(_)
+            ))
+            .is_empty()
+        );
+        assert!(!scene.items.iter().any(|i| matches!(i, Item::Spot { .. })));
+        assert!(labels(&scene).contains(&"Documents".to_string()));
+        // It is drawn picked.
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Drop { selected: true, .. }))
+        );
     }
 }
