@@ -530,13 +530,7 @@ impl State {
             name: "Trash".into(),
             path: None,
             glow: 0.0,
-            peek: self
-                .trash
-                .list()
-                .into_iter()
-                .take(PEEK)
-                .map(|t| t.name)
-                .collect(),
+            peek: self.trash.peek(PEEK),
             place: Some(Place::Trash),
             app: None,
             fixed: true,

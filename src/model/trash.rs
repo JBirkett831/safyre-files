@@ -18,6 +18,8 @@ pub const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trash {
     root: PathBuf,
+    /// Copy-then-delete even within one filesystem (tests).
+    pub(crate) force_copy: bool,
 }
 
 /// One thing in the Trash.
@@ -34,7 +36,10 @@ pub struct Trashed {
 
 impl Trash {
     pub fn new(root: PathBuf) -> Trash {
-        Trash { root }
+        Trash {
+            root,
+            force_copy: false,
+        }
     }
 
     /// `$XDG_DATA_HOME/Trash`, else `~/.local/share/Trash`.
@@ -110,7 +115,7 @@ impl Trash {
                 use std::io::Write;
                 file.write_all(text.as_bytes())
                     .and_then(|()| file.sync_all())
-                    .and_then(|()| ops::move_to(p, &target, false, stop, progress))
+                    .and_then(|()| ops::move_to(p, &target, self.force_copy, stop, progress))
             };
             match moved {
                 Ok(()) => return Ok(target),
@@ -119,7 +124,11 @@ impl Trash {
                     let _ = fs::remove_file(&info);
                 }
                 Err(e) => {
-                    let _ = fs::remove_file(&info);
+                    // Copied in, but some of the original stayed: the copy
+                    // keeps its label.
+                    if fs::symlink_metadata(&target).is_err() {
+                        let _ = fs::remove_file(&info);
+                    }
                     return Err(e);
                 }
             }
@@ -138,6 +147,19 @@ impl Trash {
             .collect();
         items.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.name.cmp(&b.name)));
         items
+    }
+
+    /// The original names of a few things in the Trash (no order), reading
+    /// only that many info files: for the Trash drop at Home.
+    pub fn peek(&self, n: usize) -> Vec<String> {
+        let Ok(read) = fs::read_dir(self.files()) else {
+            return Vec::new();
+        };
+        read.flatten()
+            .take(n)
+            .filter_map(|e| self.trashed(&e.path()))
+            .map(|t| t.name)
+            .collect()
     }
 
     /// What `p` (directly in `files/`) was.
@@ -548,5 +570,41 @@ mod tests {
             assert!(std::str::from_utf8(at.file_name().unwrap().as_bytes()).is_ok());
         }
         assert_eq!(t.list().len(), 2);
+    }
+
+    #[test]
+    fn copied_but_original_kept_stays_labelled() {
+        use std::os::unix::fs::PermissionsExt;
+        if crate::model::ops::tests::is_root() {
+            return;
+        }
+        let (d, mut t) = setup();
+        t.force_copy = true;
+        let a = d.path().join("a");
+        fs::create_dir_all(a.join("ro")).unwrap();
+        fs::write(a.join("ro/f"), "f").unwrap();
+        fs::set_permissions(a.join("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let r = t.put(&a, SystemTime::now(), &Stop::default(), &mut none);
+        fs::set_permissions(a.join("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(r.is_err());
+        assert!(a.join("ro/f").exists());
+        // The copy in the Trash still says where it came from.
+        let list = t.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "a");
+        assert!(t.info_dir().join("a.trashinfo").exists());
+    }
+
+    #[test]
+    fn peek_reads_only_a_few() {
+        let (d, t) = setup();
+        for i in 0..6 {
+            let f = d.path().join(format!("f{i}"));
+            fs::write(&f, "").unwrap();
+            t.put(&f, SystemTime::now(), &Stop::default(), &mut none)
+                .unwrap();
+        }
+        assert_eq!(t.peek(4).len(), 4);
+        assert_eq!(Trash::new(d.path().join("none")).peek(4).len(), 0);
     }
 }
