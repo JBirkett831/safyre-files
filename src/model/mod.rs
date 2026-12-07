@@ -7,4 +7,5 @@ pub mod ops;
 pub mod place;
 pub mod recent;
 pub mod seen;
+pub mod trash;
 pub mod tree;

@@ -157,7 +157,7 @@ pub fn remove_tree(p: &Path) -> io::Result<()> {
 }
 
 /// Remove our own partial copy, even where it copied read-only folders.
-fn remove_ours(p: &Path) -> io::Result<()> {
+pub(crate) fn remove_ours(p: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = fs::symlink_metadata(p)?;
     if meta.is_dir() {
@@ -214,7 +214,7 @@ pub fn free_name(dir: &Path, name: &OsStr, folder: bool) -> OsString {
 
 /// Where `item` really is: its folder resolved, the item itself not (so a
 /// link stays a link).
-fn real_place(item: &Path) -> PathBuf {
+pub(crate) fn real_place(item: &Path) -> PathBuf {
     match (item.parent(), item.file_name()) {
         (Some(dir), Some(name)) => fs::canonicalize(dir)
             .unwrap_or_else(|_| dir.to_path_buf())
