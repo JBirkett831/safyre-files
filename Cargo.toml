@@ -16,6 +16,10 @@ resvg = "0.45"
 png = "0.17"
 anyhow = "1"
 rustix = { version = "1", features = ["fs"] }
+zbus = "5"
+async-process = "2"
+futures-lite = "2"
+async-channel = "2"
 
 [dev-dependencies]
 tempfile = "3"
