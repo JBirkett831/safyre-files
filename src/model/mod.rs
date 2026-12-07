@@ -10,6 +10,7 @@ pub mod openwith;
 pub mod ops;
 pub mod place;
 pub mod recent;
+pub mod search;
 pub mod seen;
 pub mod trash;
 pub mod tree;
