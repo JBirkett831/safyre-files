@@ -46,7 +46,9 @@ pub enum Item {
         x: f32,
         y: f32,
         text: String,
+        /// Resting size; drawn scaled by `zoom`.
         size: f32,
+        zoom: f32,
         max_w: f32,
         /// 0 = black, 1 = white.
         grey: f32,
@@ -123,6 +125,7 @@ pub const PEEK_SIZE: f32 = 9.5;
 pub const TITLE_SIZE: f32 = 15.0;
 pub const RING_LABEL_SIZE: f32 = 11.0;
 pub const BEAD_R: f32 = 11.0;
+pub const BEAD_LABEL_SIZE: f32 = 10.5;
 /// Shown at the bottom when there's more than fits.
 pub const SCROLL_HINT: &str = "Scroll for more";
 
@@ -131,12 +134,25 @@ pub fn chars_for(w: f32, size: f32) -> usize {
     ((w / (size * 0.56)).floor() as usize).max(1)
 }
 
-fn label(x: f32, y: f32, text: &str, size: f32, max_w: f32, grey: f32, alpha: f32) -> Item {
+/// A label of resting `size`, drawn `zoom` times as big, at most `max_w`
+/// wide on screen.
+#[allow(clippy::too_many_arguments)]
+fn label(
+    x: f32,
+    y: f32,
+    text: &str,
+    size: f32,
+    zoom: f32,
+    max_w: f32,
+    grey: f32,
+    alpha: f32,
+) -> Item {
     Item::Label {
         x,
         y,
-        text: truncate_label(text, chars_for(max_w, size)),
+        text: truncate_label(text, chars_for(max_w / zoom.max(0.01), size)),
         size,
+        zoom,
         max_w,
         grey,
         alpha,
@@ -168,7 +184,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
         let max_w = rx * 0.7;
         scene
             .items
-            .push(label(cx, ly, &text, RING_LABEL_SIZE, max_w, 0.4, 1.0));
+            .push(label(cx, ly, &text, RING_LABEL_SIZE, 1.0, max_w, 0.4, 1.0));
         scene.targets.push((
             Area::Band {
                 cx,
@@ -207,6 +223,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
         cy - iry * 0.86,
         &place_name,
         TITLE_SIZE,
+        1.0,
         irx * 0.9,
         0.07,
         alpha,
@@ -251,7 +268,8 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     x,
                     top,
                     &f.name,
-                    NAME_SIZE * scale,
+                    NAME_SIZE,
+                    scale,
                     dw * 0.8,
                     0.07,
                     alpha,
@@ -263,7 +281,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     }
                     scene
                         .items
-                        .push(label(x, ly, line, PEEK_SIZE * scale, dw * 0.7, 0.55, alpha));
+                        .push(label(x, ly, line, PEEK_SIZE, scale, dw * 0.7, 0.55, alpha));
                 }
                 scene.targets.push((
                     Area::Rect {
@@ -294,7 +312,8 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     x,
                     y + 12.0 * scale,
                     &f.name,
-                    10.5 * scale,
+                    BEAD_LABEL_SIZE,
+                    scale,
                     p.w * scale,
                     0.33,
                     alpha,
@@ -319,6 +338,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
             cy + iry * 0.9,
             SCROLL_HINT,
             10.0,
+            1.0,
             irx * 0.5,
             0.55,
             alpha,
@@ -327,13 +347,14 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
     if let Some(err) = &contents.error {
         scene
             .items
-            .push(label(area.cx, area.cy, err, 13.0, irx, 0.4, alpha));
+            .push(label(area.cx, area.cy, err, 13.0, 1.0, irx, 0.4, alpha));
     } else if nf + nb == 0 {
         scene.items.push(label(
             area.cx,
             area.cy,
             "Nothing here",
             13.0,
+            1.0,
             irx,
             0.6,
             alpha,
@@ -530,6 +551,32 @@ mod tests {
         }
         s.refresh();
         assert!(hint(&build(&mut s, W, H, settled())));
+    }
+
+    #[test]
+    fn labels_keep_their_size_while_zooming() {
+        // Text is drawn once at its resting size and scaled, so zooming
+        // doesn't redraw every name at a dozen sizes.
+        let d = home();
+        let mut s = state(d.path());
+        let now = SystemTime::now();
+        s.on_action(crate::state::Action::Enter(2), now);
+        let scene = build(&mut s, W, H, now + crate::state::ZOOM_TIME / 3);
+        let names: Vec<(f32, f32)> = scene
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Label {
+                    size, zoom, text, ..
+                } if text != "Documents" => Some((*size, *zoom)),
+                _ => None,
+            })
+            .collect();
+        assert!(!names.is_empty());
+        assert!(names.iter().all(|(size, _)| {
+            [NAME_SIZE, PEEK_SIZE, BEAD_LABEL_SIZE, RING_LABEL_SIZE, 13.0].contains(size)
+        }));
+        assert!(names.iter().any(|(_, zoom)| *zoom < 1.0));
     }
 
     #[test]

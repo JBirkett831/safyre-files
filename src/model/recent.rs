@@ -64,13 +64,22 @@ pub fn scan(home: &Path, now: SystemTime) -> Vec<RecentItem> {
     scan_with(home, now, &Disk)
 }
 
-pub(crate) fn scan_with(home: &Path, now: SystemTime, times: &dyn Times) -> Vec<RecentItem> {
+/// Entries the walk reads at most: Recent stays quick however big Home is.
+pub const BUDGET: usize = 20_000;
+
+pub(crate) fn scan_budget(
+    home: &Path,
+    now: SystemTime,
+    times: &dyn Times,
+    budget: usize,
+) -> Vec<RecentItem> {
     let mut found: HashMap<PathBuf, (Kind, SystemTime)> = HashMap::new();
     let mut walk = Walk {
         home,
         now,
         times,
         found: &mut found,
+        left: budget,
     };
     walk.folder(home, 0, None);
     let mut items: Vec<RecentItem> = found
@@ -87,11 +96,17 @@ pub(crate) fn scan_with(home: &Path, now: SystemTime, times: &dyn Times) -> Vec<
     items
 }
 
+pub(crate) fn scan_with(home: &Path, now: SystemTime, times: &dyn Times) -> Vec<RecentItem> {
+    scan_budget(home, now, times, BUDGET)
+}
+
 struct Walk<'a> {
     home: &'a Path,
     now: SystemTime,
     times: &'a dyn Times,
     found: &'a mut HashMap<PathBuf, (Kind, SystemTime)>,
+    /// Entries still allowed to be read.
+    left: usize,
 }
 
 impl Walk<'_> {
@@ -120,6 +135,10 @@ impl Walk<'_> {
             });
         let project = if is_project { Some(dir) } else { project };
         for item in items {
+            if self.left == 0 {
+                return;
+            }
+            self.left -= 1;
             let name = item.file_name();
             let name = name.to_string_lossy();
             if name.starts_with('.') {
@@ -340,6 +359,22 @@ mod tests {
         h.folder("a", None);
         std::os::unix::fs::symlink(h.p(""), h.p("a/loop")).unwrap();
         assert!(h.rel().is_empty());
+    }
+
+    #[test]
+    fn walk_stops_after_budget() {
+        let mut h = Home::new();
+        h.folder("deep", None);
+        for i in 0..30 {
+            h.file(&format!("deep/f{i:02}"), Some(hours_ago(1)));
+        }
+        // With room for only a few entries, the walk gives up early
+        // instead of reading the whole tree.
+        // Room only for the folder itself: none of its files are read.
+        let items = scan_budget(h.dir.path(), SystemTime::now(), &h.times, 1);
+        assert!(items.is_empty(), "{items:?}");
+        let all = scan_budget(h.dir.path(), SystemTime::now(), &h.times, 1000);
+        assert_eq!(all.len(), 1); // "deep" (no project): one top folder
     }
 
     #[test]

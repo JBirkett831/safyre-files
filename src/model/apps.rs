@@ -15,8 +15,91 @@ pub struct App {
     pub icon: Option<String>,
     /// Where its `.desktop` file is (marked seen when launched).
     pub file: PathBuf,
-    /// When its `.desktop` file appeared: new apps glow.
+    /// When it was first noticed (see [`Known`]): new apps glow.
     pub born: SystemTime,
+    /// Runs in a terminal (`Terminal=true`).
+    pub terminal: bool,
+}
+
+/// The terminal that terminal apps run in.
+pub const TERMINAL: &str = "kitty";
+
+/// Whether `program` is a path to a file, or found on `$PATH`.
+pub fn in_path(program: &str) -> bool {
+    if program.contains('/') {
+        return Path::new(program).is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+        .unwrap_or(false)
+}
+
+/// Which apps have been seen before, and since when: an app glows only
+/// when it is new to this computer, not each time an update replaces its
+/// `.desktop` file. Kept in `~/.local/state/safyre-files/known-apps.tsv`.
+pub struct Known {
+    file: PathBuf,
+    first_run: bool,
+    ids: std::collections::HashMap<String, SystemTime>,
+}
+
+impl Known {
+    pub fn default_path() -> PathBuf {
+        super::seen::Seen::default_path().with_file_name("known-apps.tsv")
+    }
+
+    pub fn load(file: &Path) -> Known {
+        let text = std::fs::read_to_string(file);
+        let mut ids = std::collections::HashMap::new();
+        if let Ok(text) = &text {
+            for line in text.lines() {
+                if let Some((secs, id)) = line.split_once('\t')
+                    && let Ok(secs) = secs.parse::<u64>()
+                {
+                    let when = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+                    ids.insert(id.to_string(), when);
+                }
+            }
+        }
+        Known {
+            file: file.to_path_buf(),
+            first_run: text.is_err(),
+            ids,
+        }
+    }
+
+    /// Set each app's `born` to when it was first seen. On the very first
+    /// run every app counts as old.
+    pub fn stamp(&mut self, apps: &mut [App], now: SystemTime) {
+        let first = if self.first_run {
+            SystemTime::UNIX_EPOCH
+        } else {
+            now
+        };
+        for app in apps {
+            app.born = *self.ids.entry(app.id.clone()).or_insert(first);
+        }
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let mut text = String::new();
+        for (id, when) in &self.ids {
+            if id.contains('\n') {
+                continue;
+            }
+            let secs = when
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            text.push_str(&format!("{secs}\t{id}\n"));
+        }
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = self.file.with_extension("tsv.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, &self.file)
+    }
 }
 
 /// Our desktop's name, for `OnlyShowIn` / `NotShowIn`.
@@ -127,6 +210,14 @@ fn parse(id: &str, file: &Path) -> Option<App> {
         return None;
     }
     let exec = keys.get("Exec").filter(|e| !e.is_empty())?.clone();
+    // Left behind by an uninstalled program: nothing would start.
+    if keys.get("TryExec").is_some_and(|t| !in_path(t)) {
+        return None;
+    }
+    let terminal = yes("Terminal");
+    if terminal && !in_path(TERMINAL) {
+        return None;
+    }
     let name = keys.get("Name").filter(|n| !n.is_empty())?.clone();
     let born = std::fs::metadata(file)
         .map(|m| super::tree::born(&m))
@@ -138,6 +229,7 @@ fn parse(id: &str, file: &Path) -> Option<App> {
         icon: keys.get("Icon").filter(|i| !i.is_empty()).cloned(),
         file: file.to_path_buf(),
         born,
+        terminal,
     })
 }
 
@@ -238,6 +330,83 @@ mod tests {
     }
 
     const FIREFOX: &str = "[Desktop Entry]\nType=Application\nName=Firefox\nName[de]=Feuerfuchs\nExec=firefox %u\nIcon=firefox\n\n[Desktop Action new-window]\nName=New Window\nExec=firefox --new-window\n";
+
+    fn named(id: &str) -> App {
+        App {
+            id: id.into(),
+            name: id.into(),
+            exec: "x".into(),
+            icon: None,
+            file: PathBuf::from(format!("/a/{id}")),
+            born: SystemTime::now(),
+            terminal: false,
+        }
+    }
+
+    #[test]
+    fn first_run_nothing_glows() {
+        let d = tempfile::tempdir().unwrap();
+        let mut known = Known::load(&d.path().join("known.tsv"));
+        let mut apps = vec![named("a"), named("b")];
+        known.stamp(&mut apps, SystemTime::now());
+        assert!(apps.iter().all(|a| a.born == SystemTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn app_installed_later_is_new_and_updates_are_not() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("known.tsv");
+        let mut known = Known::load(&file);
+        known.stamp(&mut [named("a")], SystemTime::now());
+        known.save().unwrap();
+        let mut known = Known::load(&file);
+        let now = SystemTime::now();
+        // "a" was updated (fresh .desktop file); "b" is newly installed.
+        let mut apps = vec![named("a"), named("b")];
+        known.stamp(&mut apps, now);
+        assert_eq!(apps[0].born, SystemTime::UNIX_EPOCH);
+        let b = apps[1].born.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let n = now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(b.as_secs(), n.as_secs());
+    }
+
+    #[test]
+    fn tryexec_missing_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        write(
+            p,
+            "gone.desktop",
+            "[Desktop Entry]\nType=Application\nName=Gone\nExec=gone\nTryExec=/nonexistent/gone\n",
+        );
+        write(
+            p,
+            "sh.desktop",
+            "[Desktop Entry]\nType=Application\nName=Sh\nExec=sh\nTryExec=sh\n",
+        );
+        let names: Vec<String> = load_apps(&[p.to_path_buf()])
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["Sh"]);
+    }
+
+    #[test]
+    fn terminal_apps_marked() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "htop.desktop",
+            "[Desktop Entry]\nType=Application\nName=htop\nExec=htop\nTerminal=true\n",
+        );
+        let apps = load_apps(&[d.path().to_path_buf()]);
+        // Kept only where there's a terminal to run it in.
+        if in_path(TERMINAL) {
+            assert!(apps[0].terminal);
+        } else {
+            assert!(apps.is_empty());
+        }
+    }
 
     #[test]
     fn parses_name_exec_icon() {

@@ -81,6 +81,35 @@ pub fn born(meta: &std::fs::Metadata) -> SystemTime {
     })
 }
 
+/// The first `n` names in `dir` (folders first, then files, ignoring case),
+/// without reading each entry's details: for a folder drop's peek.
+pub fn peek_names(dir: &Path, show_hidden: bool, n: usize) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<(bool, String)> = read
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') {
+                return None;
+            }
+            // The kind comes with the listing; only links need a look.
+            let folder = match e.file_type() {
+                Ok(t) if t.is_symlink() => e.path().is_dir(),
+                Ok(t) => t.is_dir(),
+                Err(_) => false,
+            };
+            Some((!folder, name))
+        })
+        .collect();
+    names.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+    });
+    names.into_iter().take(n).map(|(_, n)| n).collect()
+}
+
 /// `name` cut to `max_chars`, ending in "…" when cut. Newlines become spaces.
 pub fn truncate_label(name: &str, max_chars: usize) -> String {
     let clean: String = name
@@ -175,6 +204,17 @@ mod tests {
         let list = list_dir(d.path(), false).unwrap();
         assert_eq!(list[0].name, "bad\u{fffd}name");
         assert_eq!(list[0].path.file_name().unwrap(), raw);
+    }
+
+    #[test]
+    fn peek_names_folders_first_capped() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.txt"), "").unwrap();
+        fs::create_dir(d.path().join("Zed")).unwrap();
+        fs::write(d.path().join(".h"), "").unwrap();
+        fs::write(d.path().join("b.txt"), "").unwrap();
+        assert_eq!(peek_names(d.path(), false, 2), ["Zed", "a.txt"]);
+        assert!(peek_names(&d.path().join("missing"), false, 4).is_empty());
     }
 
     #[test]

@@ -14,10 +14,12 @@ use glutin_winit::{DisplayBuilder, GlWindow};
 use raw_window_handle::HasWindowHandle;
 use winit::{event_loop::ActiveEventLoop, window::Window};
 
+/// Fields drop in order: the surface and context go before the window
+/// they draw into.
 pub struct Gpu {
-    pub window: Window,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
+    pub window: Window,
 }
 
 impl Gpu {
@@ -51,7 +53,7 @@ impl Gpu {
             .build_surface_attributes(Default::default())
             .context("surface size")?;
         // SAFETY: the window outlives the surface and context (all three
-        // live in `Gpu`, the window dropped last), and both are made for
+        // live in `Gpu`, declared so the window drops last), and both are made for
         // this display and config.
         #[allow(unsafe_code)]
         let (context, surface) = unsafe {
@@ -66,9 +68,9 @@ impl Gpu {
             unsafe { glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s)) };
         Ok((
             Gpu {
-                window,
                 surface,
                 context,
+                window,
             },
             gl,
         ))

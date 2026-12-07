@@ -6,16 +6,20 @@ use std::{
 };
 
 use crate::model::{
-    apps::{App, exec_command},
+    apps::{App, TERMINAL, exec_command},
     glow::{folder_glow, glow},
     place::{Location, Place},
     recent,
     seen::Seen,
-    tree::{Kind, list_dir},
+    tree::{Kind, list_dir, peek_names},
 };
 
 /// How long zooming in or out takes.
 pub const ZOOM_TIME: Duration = Duration::from_millis(420);
+
+/// Even when nothing changed on disk, list again this often: glow fades
+/// with time.
+pub const RELIST_ANYWAY: Duration = Duration::from_secs(60);
 
 /// The zoom under way after going in or out.
 #[derive(Debug, Clone, Copy)]
@@ -72,6 +76,15 @@ fn file_name(p: &Path) -> String {
 /// Names shown in a folder drop.
 const PEEK: usize = 4;
 
+struct Cached {
+    place: Place,
+    hidden: bool,
+    contents: Contents,
+    /// The listed folder's modification time, to notice changes.
+    mtime: Option<SystemTime>,
+    listed: SystemTime,
+}
+
 pub struct State {
     pub location: Location,
     pub show_hidden: bool,
@@ -80,7 +93,11 @@ pub struct State {
     pub seen: Seen,
     pub home: PathBuf,
     pub apps: Vec<App>,
-    cache: Option<(Place, bool, Contents)>,
+    cache: Option<Cached>,
+    /// The disk may have changed: check before using the cache.
+    stale: bool,
+    /// How many times a place was listed (for tests).
+    pub(crate) lists: usize,
 }
 
 impl State {
@@ -109,22 +126,49 @@ impl State {
             home,
             apps,
             cache: None,
+            stale: false,
+            lists: 0,
         }
     }
 
     /// Forget the listing so the next frame reads the folder again.
     pub fn refresh(&mut self) {
-        self.cache = None;
+        self.stale = true;
+    }
+
+    /// The modification time of the folder a place lists, if it is one.
+    fn mtime(&self, place: &Place) -> Option<SystemTime> {
+        let dir = match place {
+            Place::Home => &self.home,
+            Place::Folder(p) => p,
+            Place::Recent | Place::Applications => return None,
+        };
+        std::fs::metadata(dir).and_then(|m| m.modified()).ok()
     }
 
     pub fn contents(&mut self, now: SystemTime) -> &Contents {
         let place = self.location.current().clone();
-        let fresh = matches!(&self.cache, Some((p, h, _)) if *p == place && *h == self.show_hidden);
-        if !fresh {
+        let mtime = self.mtime(&place);
+        let usable = self.cache.as_ref().is_some_and(|c| {
+            c.place == place
+                && c.hidden == self.show_hidden
+                && (!self.stale
+                    || (c.mtime == mtime
+                        && now.duration_since(c.listed).unwrap_or_default() < RELIST_ANYWAY))
+        });
+        self.stale = false;
+        if !usable {
             let contents = self.list(&place, now);
-            self.cache = Some((place, self.show_hidden, contents));
+            self.lists += 1;
+            self.cache = Some(Cached {
+                place,
+                hidden: self.show_hidden,
+                contents,
+                mtime,
+                listed: now,
+            });
         }
-        &self.cache.as_ref().expect("just filled").2
+        &self.cache.as_ref().expect("just filled").contents
     }
 
     fn list(&self, place: &Place, now: SystemTime) -> Contents {
@@ -209,9 +253,7 @@ impl State {
         let own = std::fs::metadata(&path)
             .map(|m| glow(crate::model::tree::born(&m), self.seen.get(&path), now))
             .unwrap_or(0.0);
-        let peek = list_dir(&path, self.show_hidden)
-            .map(|v| v.into_iter().take(PEEK).map(|e| e.name).collect())
-            .unwrap_or_default();
+        let peek = peek_names(&path, self.show_hidden, PEEK);
         Shown {
             name,
             glow: own.max(folder_glow(&path, &self.seen, now)),
@@ -265,6 +307,9 @@ impl State {
 
     pub fn on_action(&mut self, a: Action, now: SystemTime) -> Effect {
         match a {
+            // Still zooming: a double-click's second click must not fall
+            // into whatever is under the pointer now.
+            Action::Enter(_) | Action::Ring(_) if self.zoom_progress(now) < 1.0 => Effect::None,
             Action::Enter(i) => {
                 let Some(place) = self
                     .contents(now)
@@ -300,11 +345,17 @@ impl State {
                 };
                 let effect = if let Some(app) = file.app.and_then(|i| self.apps.get(i)) {
                     let file = app.file.clone();
-                    let Some((program, args)) = exec_command(&app.exec) else {
+                    let terminal = app.terminal;
+                    let Some((program, mut args)) = exec_command(&app.exec) else {
                         return Effect::None;
                     };
                     self.seen.mark(&file, now);
-                    Effect::Spawn(program, args)
+                    if terminal {
+                        args.insert(0, program);
+                        Effect::Spawn(TERMINAL.into(), args)
+                    } else {
+                        Effect::Spawn(program, args)
+                    }
                 } else if let Some(path) = file.path {
                     self.seen.mark(&path, now);
                     Effect::Spawn("xdg-open".into(), vec![path.to_string_lossy().into_owned()])
@@ -369,6 +420,7 @@ mod tests {
             icon: None,
             file: PathBuf::from(format!("/usr/share/applications/{name}.desktop")),
             born: SystemTime::UNIX_EPOCH,
+            terminal: false,
         }
     }
 
@@ -396,6 +448,41 @@ mod tests {
 
     fn names(v: &[Shown]) -> Vec<&str> {
         v.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn refresh_skips_relist_when_unchanged() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.contents(now);
+        assert_eq!(f.state.lists, 1);
+        f.state.refresh();
+        f.state.contents(now);
+        assert_eq!(f.state.lists, 1, "nothing changed: no relist");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(f.home.path().join("new.txt"), "").unwrap();
+        f.state.refresh();
+        f.state.contents(now);
+        assert_eq!(f.state.lists, 2, "the folder changed");
+        f.state.refresh();
+        f.state
+            .contents(now + RELIST_ANYWAY + Duration::from_secs(1));
+        assert_eq!(
+            f.state.lists, 3,
+            "glow fades with time: relist now and then"
+        );
+    }
+
+    #[test]
+    fn enter_ignored_while_zooming() {
+        // A double-click on a folder must not fall through into a subfolder.
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::Enter(3), now);
+        let soon = now + ZOOM_TIME / 4;
+        assert_eq!(f.state.on_action(Action::Enter(0), soon), Effect::None);
+        assert_eq!(f.state.on_action(Action::Ring(0), soon), Effect::None);
+        assert_eq!(f.state.location.names(), ["Home", "Documents"]);
     }
 
     #[test]
@@ -427,9 +514,10 @@ mod tests {
         assert!(f.state.zoom.is_some_and(|z| z.inward));
         let c = f.state.contents(now);
         assert_eq!(names(&c.folders), ["School"]);
-        f.state.on_action(Action::Enter(0), now);
+        let later = now + ZOOM_TIME;
+        f.state.on_action(Action::Enter(0), later);
         assert_eq!(f.state.location.names(), ["Home", "Documents", "School"]);
-        f.state.on_action(Action::Ring(0), now);
+        f.state.on_action(Action::Ring(0), later + ZOOM_TIME);
         assert_eq!(f.state.location.names(), ["Home"]);
         assert!(f.state.zoom.is_some_and(|z| !z.inward));
     }
@@ -483,6 +571,24 @@ mod tests {
                 .seen
                 .get(Path::new("/usr/share/applications/Firefox.desktop"))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn terminal_app_runs_in_a_terminal() {
+        let mut f = fixture();
+        let mut htop = app("htop", "htop -t");
+        htop.terminal = true;
+        f.state.apps = vec![htop];
+        f.state.refresh();
+        let now = SystemTime::now();
+        f.state.on_action(Action::Enter(2), now);
+        assert_eq!(
+            f.state.on_action(Action::Open(0), now + ZOOM_TIME),
+            Effect::Spawn(
+                crate::model::apps::TERMINAL.into(),
+                vec!["htop".into(), "-t".into()]
+            )
         );
     }
 

@@ -34,12 +34,14 @@ const LINE: f32 = 40.0;
 
 pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let state = State::new(
-        start,
-        home,
-        Seen::load(&Seen::default_path()),
-        apps::load_apps(&apps::app_dirs()),
-    );
+    // Apps glow when new to this computer, not after every update.
+    let mut app_list = apps::load_apps(&apps::app_dirs());
+    let mut known = apps::Known::load(&apps::Known::default_path());
+    known.stamp(&mut app_list, SystemTime::now());
+    if let Err(e) = known.save() {
+        eprintln!("safyre-files: can't save the app list: {e}");
+    }
+    let state = State::new(start, home, Seen::load(&Seen::default_path()), app_list);
     let el = EventLoop::new()?;
     let mut app = App {
         state,

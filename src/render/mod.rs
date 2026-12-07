@@ -205,15 +205,18 @@ impl Renderer {
                     y,
                     text,
                     size,
+                    zoom,
                     grey,
                     alpha,
                     ..
                 } => {
+                    // Drawn at its resting size, scaled while zooming.
                     let px = (size * self.scale).round().max(1.0);
                     let Some((tex, tw, th)) = self.text(text, px) else {
                         continue;
                     };
-                    self.set(3, (*x, *y), (tw / 2.0, th / 2.0), (0.0, 0.0), 0.0, *alpha);
+                    let half = (tw * zoom / 2.0, th * zoom / 2.0);
+                    self.set(3, (*x, *y), half, (0.0, 0.0), 0.0, *alpha);
                     // SAFETY: as above.
                     unsafe {
                         self.gl.uniform_1_f32(self.u.grey.as_ref(), *grey);
