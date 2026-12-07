@@ -6,8 +6,14 @@
 //! requests never wait on each other and `Close` can end one by killing it.
 
 use std::{
-    collections::HashMap, ffi::OsString, future::Future, path::PathBuf, pin::Pin, process::Stdio,
-    sync::Arc,
+    collections::HashMap,
+    ffi::OsString,
+    future::Future,
+    path::PathBuf,
+    pin::Pin,
+    process::Stdio,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use futures_lite::{AsyncReadExt, AsyncWriteExt};
@@ -94,14 +100,44 @@ impl Request {
     }
 }
 
+/// How many requests are open, and when the last one ended.
+#[derive(Debug)]
+struct Activity {
+    open: usize,
+    last: Instant,
+}
+
+/// Counts a request as open while it lives (also if its call is dropped).
+struct Open(Arc<Mutex<Activity>>);
+
+impl Open {
+    fn new(a: &Arc<Mutex<Activity>>) -> Open {
+        a.lock().expect("not poisoned").open += 1;
+        Open(a.clone())
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        let mut a = self.0.lock().expect("not poisoned");
+        a.open -= 1;
+        a.last = Instant::now();
+    }
+}
+
 pub struct FileChooser {
     picker: Arc<dyn Picker>,
+    activity: Arc<Mutex<Activity>>,
 }
 
 impl FileChooser {
     pub fn new(picker: impl Picker) -> FileChooser {
         FileChooser {
             picker: Arc::new(picker),
+            activity: Arc::new(Mutex::new(Activity {
+                open: 0,
+                last: Instant::now(),
+            })),
         }
     }
 
@@ -113,6 +149,7 @@ impl FileChooser {
         title: &str,
         options: &Options,
     ) -> (u32, HashMap<String, OwnedValue>) {
+        let _open = Open::new(&self.activity);
         let (pick, questions) = parse(method, title, options);
         let (tx, rx) = async_channel::bounded::<()>(1);
         match server.at(&handle, Request { close: tx }).await {
@@ -207,16 +244,46 @@ pub fn serve_on(conn: &zbus::blocking::Connection, picker: impl Picker) -> zbus:
     Ok(())
 }
 
-/// `safyre-files --portal`: own the backend's name on the session bus and
-/// answer requests with picker windows until killed.
+/// Serve the file chooser on `conn` under `BUS_NAME` until no request has
+/// been open for `idle`; then give the name back and return. (D-Bus starts
+/// a fresh one, with the session's current environment and binary, for
+/// the next request.) Never leaves while a request is open.
+pub fn serve_until_idle(
+    conn: &zbus::blocking::Connection,
+    picker: impl Picker,
+    idle: Duration,
+) -> zbus::Result<()> {
+    let chooser = FileChooser::new(picker);
+    let activity = chooser.activity.clone();
+    // The object first: a call queued for the name finds it there.
+    conn.object_server().at(PATH, chooser)?;
+    conn.request_name(BUS_NAME)?;
+    let quiet = |a: &Activity| a.open == 0 && a.last.elapsed() >= idle;
+    let tick = (idle / 4).clamp(Duration::from_millis(20), Duration::from_secs(5));
+    loop {
+        std::thread::sleep(tick);
+        if !quiet(&activity.lock().expect("not poisoned")) {
+            continue;
+        }
+        conn.release_name(BUS_NAME)?;
+        // Calls already on their way to us are still answered.
+        std::thread::sleep(Duration::from_millis(250));
+        while activity.lock().expect("not poisoned").open > 0 {
+            std::thread::sleep(tick);
+        }
+        conn.object_server().remove::<FileChooser, _>(PATH)?;
+        return Ok(());
+    }
+}
+
+/// How long `--portal` stays without a request.
+const IDLE: Duration = Duration::from_secs(120);
+
+/// `safyre-files --portal`: answer requests on the session bus with picker
+/// windows; leave after a while without any.
 pub fn run() -> anyhow::Result<()> {
     let picker = ProcessPicker::this_program()?;
-    let conn = zbus::blocking::connection::Builder::session()?
-        .serve_at(PATH, FileChooser::new(picker))?
-        .name(BUS_NAME)?
-        .build()?;
-    let _keep = conn;
-    loop {
-        std::thread::park();
-    }
+    let conn = zbus::blocking::connection::Builder::session()?.build()?;
+    serve_until_idle(&conn, picker, IDLE)?;
+    Ok(())
 }

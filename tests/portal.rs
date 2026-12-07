@@ -487,3 +487,46 @@ fn data_files_name_the_service() {
             .any(|l| l == "Exec=/usr/bin/safyre-files --portal")
     );
 }
+
+#[test]
+fn leaves_when_idle_but_never_mid_request() {
+    use safyre_files::portal::service::serve_until_idle;
+    let Some(bus) = bus() else { return };
+    // A picker that waits for the test's go-ahead.
+    let (started_tx, started_rx) = async_channel::unbounded();
+    let (go_tx, go_rx) = async_channel::unbounded();
+    let conn = connect(&bus);
+    let serving = {
+        let conn = conn.clone();
+        std::thread::spawn(move || {
+            serve_until_idle(
+                &conn,
+                Together {
+                    started: started_tx,
+                    go: go_rx,
+                },
+                Duration::from_millis(300),
+            )
+        })
+    };
+    let c = connect(&bus);
+    let dbus = zbus::blocking::fdo::DBusProxy::new(&c).unwrap();
+    wait_for("the service to take its name", || {
+        dbus.name_has_owner(BUS_NAME.try_into().unwrap()).unwrap()
+    });
+    let call = {
+        let c = c.clone();
+        std::thread::spawn(move || call(&c, "OpenFile", "/r/slow", "slow", HashMap::new()))
+    };
+    wait_for("the picker to start", || started_rx.try_recv().is_ok());
+    // Well past the idle time, a request is still open: still serving.
+    std::thread::sleep(Duration::from_millis(900));
+    assert!(!serving.is_finished());
+    go_tx.send_blocking(()).unwrap();
+    assert_eq!(call.join().unwrap().0, 0);
+    // Then idle: it leaves, and lets go of the name.
+    wait_for("the service to leave", || serving.is_finished());
+    serving.join().unwrap().unwrap();
+    let owner = dbus.name_has_owner(BUS_NAME.try_into().unwrap()).unwrap();
+    assert!(!owner, "the name is free for the next start");
+}
