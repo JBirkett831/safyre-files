@@ -571,3 +571,79 @@ fn answered_at_once_even_if_the_picker_hangs_after() {
     // Given a moment to leave by itself, then ended.
     wait_for("the hung picker to be ended", || !alive(pid));
 }
+
+/// A picker that never answers, and counts how often it was started.
+#[derive(Clone, Default)]
+struct Never {
+    started: Arc<Mutex<usize>>,
+}
+
+impl Picker for Never {
+    fn pick(&self, _pick: Pick) -> Pin<Box<dyn Future<Output = Ending> + Send + 'static>> {
+        *self.started.lock().unwrap() += 1;
+        Box::pin(futures_lite::future::pending())
+    }
+}
+
+#[test]
+fn a_close_that_comes_before_the_request_is_honoured() {
+    let Some(bus) = bus() else { return };
+    let never = Never::default();
+    let _s = service(&bus, never.clone());
+    let c = connect(&bus);
+    let handle = "/org/freedesktop/portal/desktop/request/1_9/early";
+    // (zbus runs calls concurrently: Close may be handled before OpenFile
+    // has put its Request object up.)
+    assert!(close(&c, handle).is_err(), "nothing there yet");
+    let answer = {
+        let c = c.clone();
+        std::thread::spawn(move || call(&c, "OpenFile", handle, "", HashMap::new()))
+    };
+    wait_for("the closed request to end", || answer.is_finished());
+    assert_eq!(answer.join().unwrap().0, 2);
+    assert_eq!(*never.started.lock().unwrap(), 0, "no window for it");
+}
+
+#[test]
+fn the_picker_ends_when_the_frontend_goes_away() {
+    let Some(bus) = bus() else { return };
+    if Command::new("gdbus").arg("help").output().is_err() {
+        eprintln!("no gdbus: skipped");
+        return;
+    }
+    let d = tempfile::tempdir().unwrap();
+    let pidfile = d.path().join("pid");
+    let script = format!("echo $$ > '{}'; exec sleep 30", pidfile.display());
+    let _s = service(
+        &bus,
+        ProcessPicker {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        },
+    );
+    // The "frontend": a process of its own that we can kill.
+    let mut frontend = Command::new("gdbus")
+        .args(["call", "--address", &bus.addr, "--dest", BUS_NAME])
+        .args(["--object-path", PATH])
+        .args([
+            "--method",
+            "org.freedesktop.impl.portal.FileChooser.OpenFile",
+        ])
+        .args(["/r/gone", "app", "", "title", "{}"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the picker to start", || {
+        std::fs::read_to_string(&pidfile).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    frontend.kill().unwrap();
+    frontend.wait().unwrap();
+    wait_for("the picker to be ended", || !alive(pid));
+    assert!(close(&connect(&bus), "/r/gone").is_err(), "request gone");
+}
