@@ -90,10 +90,10 @@ pub fn visible_rings(names: &[String]) -> Vec<Ring> {
             label,
         });
     }
-    for depth in merged..ancestors {
+    for (depth, name) in names.iter().enumerate().take(ancestors).skip(merged) {
         rings.push(Ring::Single {
             depth,
-            name: names[depth].clone(),
+            name: name.clone(),
         });
     }
     rings
