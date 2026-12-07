@@ -1060,6 +1060,7 @@ impl State {
     /// The worker reports back.
     pub fn on_report(&mut self, r: Report, now: SystemTime) -> Effect {
         match r {
+            Report::AppProgress(_) | Report::AppDone(_) => {}
             Report::Progress(f) => {
                 if let Some(b) = &mut self.busy {
                     b.progress = f;

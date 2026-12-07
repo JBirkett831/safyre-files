@@ -2,11 +2,16 @@
 //! stops the window from drawing.
 
 use std::{
-    sync::mpsc::{Receiver, Sender, channel},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, Sender, channel},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 use crate::model::{
+    install::{self, Installed, Kind, Paths, Record, Runner, SystemRunner},
     ops::{Job, Outcome, Stop, run},
     trash::Trash,
 };
@@ -19,7 +24,49 @@ pub enum Report {
     /// How far the running job has got, 0..=1.
     Progress(f32),
     Done(Outcome),
+    /// How far the running install or uninstall has got, 0..=1.
+    AppProgress(f32),
+    AppDone(Box<AppDone>),
 }
+
+/// Installing or uninstalling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppWork {
+    Install { file: PathBuf, kind: Kind },
+    Uninstall { name: String, record: Record },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppJob {
+    pub work: AppWork,
+    pub paths: Paths,
+}
+
+/// How an install or uninstall went (Installed: None for an uninstall).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppDone {
+    pub job: AppJob,
+    pub result: Result<Option<Installed>, String>,
+}
+
+/// Run an app job; a panic becomes an error.
+pub fn run_app(job: &AppJob, runner: &dyn Runner, progress: &mut dyn FnMut(f32)) -> AppDone {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &job.work {
+        AppWork::Install { file, kind } => {
+            install::install(*kind, file, &job.paths, runner, progress).map(Some)
+        }
+        AppWork::Uninstall { record, .. } => {
+            install::uninstall(record, &job.paths, runner, progress).map(|()| None)
+        }
+    }))
+    .unwrap_or_else(|_| Err("Something went wrong, so it stopped".into()));
+    AppDone {
+        job: job.clone(),
+        result,
+    }
+}
+
+type Wake = Arc<Mutex<Box<dyn Fn() + Send>>>;
 
 enum Task {
     Job(Job),
@@ -29,6 +76,10 @@ enum Task {
 pub struct Worker {
     tx: Option<Sender<Task>>,
     rx: Receiver<Report>,
+    /// For app jobs, which run on threads of their own.
+    out: Sender<Report>,
+    wake: Wake,
+    runner: Arc<dyn Runner>,
     /// Set when the window closes: the running copy stops at its next
     /// chunk and removes its partial.
     stop: Stop,
@@ -53,8 +104,21 @@ pub fn not_done(job: &Job, why: &str) -> Outcome {
 impl Worker {
     /// Start the thread; `wake` is called after each report is sent.
     pub fn start(wake: impl Fn() + Send + 'static) -> Worker {
+        Worker::start_with(wake, Arc::new(SystemRunner))
+    }
+
+    /// As `start`, installing through `runner`.
+    pub fn start_with(wake: impl Fn() + Send + 'static, runner: Arc<dyn Runner>) -> Worker {
+        let wake: Wake = Arc::new(Mutex::new(Box::new(wake)));
         let (tx, tasks) = channel::<Task>();
         let (out, rx) = channel();
+        let app_out = out.clone();
+        let app_wake = wake.clone();
+        let wake = move || {
+            if let Ok(w) = wake.lock() {
+                w();
+            }
+        };
         let spawned = std::thread::Builder::new()
             .name("safyre-files-work".into())
             .spawn(move || {
@@ -92,6 +156,9 @@ impl Worker {
             // With no thread, sending fails and the job is reported back.
             tx: thread.as_ref().map(|_| tx),
             rx,
+            out: app_out,
+            wake: app_wake,
+            runner,
             stop: Stop::default(),
             thread,
         }
@@ -106,6 +173,40 @@ impl Worker {
         tx.send(Task::Job(job)).map_err(|e| match e.0 {
             Task::Job(j) => j,
             Task::Purge(_) => unreachable!("sent a job"),
+        })
+    }
+
+    /// Install or uninstall on a thread of its own (an RPM can take
+    /// minutes; moving things goes on meanwhile). Gives the job back if
+    /// the worker has finished.
+    pub fn app(&self, job: AppJob) -> Result<(), Box<AppJob>> {
+        if self.tx.is_none() {
+            return Err(Box::new(job));
+        }
+        let (out, wake, runner) = (self.out.clone(), self.wake.clone(), self.runner.clone());
+        let back = job.clone();
+        let woken = move || {
+            if let Ok(w) = wake.lock() {
+                w();
+            }
+        };
+        let spawned = std::thread::Builder::new()
+            .name("safyre-files-install".into())
+            .spawn(move || {
+                let mut last = Instant::now();
+                let done = run_app(&job, &*runner, &mut |f| {
+                    if last.elapsed() >= PROGRESS_EVERY {
+                        last = Instant::now();
+                        let _ = out.send(Report::AppProgress(f));
+                        woken();
+                    }
+                });
+                let _ = out.send(Report::AppDone(Box::new(done)));
+                woken();
+            });
+        spawned.map(|_| ()).map_err(|e| {
+            eprintln!("safyre-files: can't start installing: {e}");
+            Box::new(back)
         })
     }
 
@@ -194,6 +295,93 @@ mod tests {
         let out = run_guarded(&job, &mut |_| panic!("boom"));
         assert!(out.error.is_some());
         assert_eq!(out.left, [d.path().join("a")]);
+    }
+
+    #[test]
+    fn app_job_runs_off_thread_with_progress() {
+        use crate::model::install::run::fake::FakeRunner;
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::for_home(d.path());
+        let file = d.path().join("gimp.flatpakref");
+        fs::write(&file, "[Flatpak Ref]\nName=org.gimp.GIMP\n").unwrap();
+        let runner = Arc::new(FakeRunner::default());
+        let main = std::thread::current().id();
+        let exports = paths.flatpak_exports.clone();
+        runner.on_do("flatpak install", 0, "10%\n100%\n", move |_| {
+            assert_ne!(
+                std::thread::current().id(),
+                main,
+                "not on the window's thread"
+            );
+            std::thread::sleep(PROGRESS_EVERY * 2);
+            fs::create_dir_all(&exports).unwrap();
+            fs::write(exports.join("org.gimp.GIMP.desktop"), "").unwrap();
+        });
+        let (woke_tx, woke) = mpsc::channel();
+        let w = Worker::start_with(
+            move || {
+                let _ = woke_tx.send(());
+            },
+            runner.clone(),
+        );
+        let job = AppJob {
+            work: AppWork::Install {
+                file: file.clone(),
+                kind: Kind::FlatpakRef,
+            },
+            paths: paths.clone(),
+        };
+        w.app(job.clone()).unwrap();
+        let mut done = None;
+        let mut progress = Vec::new();
+        while done.is_none() {
+            woke.recv_timeout(Duration::from_secs(5)).expect("woken");
+            while let Some(r) = w.try_recv() {
+                match r {
+                    Report::AppProgress(p) => progress.push(p),
+                    Report::AppDone(d) => done = Some(*d),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        let done = done.unwrap();
+        assert_eq!(done.job, job);
+        let installed = done.result.unwrap().unwrap();
+        assert_eq!(installed.desktops, ["org.gimp.GIMP.desktop"]);
+        assert!(runner.ran("flatpak install --user"));
+        assert!(progress.iter().all(|p| (0.0..=1.0).contains(p)));
+    }
+
+    #[test]
+    fn app_job_panic_is_reported() {
+        struct Boom;
+        impl Runner for Boom {
+            fn run(
+                &self,
+                _: &install::Cmd,
+                _: &mut dyn FnMut(&str),
+            ) -> std::io::Result<install::Finished> {
+                panic!("boom")
+            }
+        }
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("x.flatpakref");
+        fs::write(&file, "[Flatpak Ref]\nName=org.a.B\n").unwrap();
+        let job = AppJob {
+            work: AppWork::Install {
+                file,
+                kind: Kind::FlatpakRef,
+            },
+            paths: Paths::for_home(d.path()),
+        };
+        let done = run_app(&job, &Boom, &mut |_| {});
+        assert_eq!(
+            done.result,
+            Err("Something went wrong, so it stopped".into())
+        );
+        let mut w = Worker::start(|| {});
+        w.finish();
+        assert!(w.app(job).is_err());
     }
 
     #[test]
