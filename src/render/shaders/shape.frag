@@ -59,16 +59,22 @@ const vec2 FAR = vec2(0.5446, 0.8387); // normalize(0.55, 0.85)
 vec4 drop(vec2 p) {
     float d = ell(p, shape);
     float cover = clamp(0.5 - d / px, 0.0, 1.0);
-    float ds = ell(p - vec2(0.0, shape.y * 0.08 + 3.0), shape);
-    float shadow = 0.16 * (1.0 - smoothstep(-6.0, 12.0, ds));
+    // Tiny drops (what a folder holds, drawn inside it) get their shadow
+    // and rim scaled down with them, and a wider, deeper rim so they read
+    // as water and not flat ovals.
+    float k = clamp(shape.y / 50.0, 0.25, 1.0);
+    float small = 1.0 - k;
+    float ds = ell(p - vec2(0.0, shape.y * 0.08 + 3.0 * k), shape);
+    float shadow = (0.16 + 0.10 * small) * (1.0 - smoothstep(-6.0 * k, 12.0 * k, ds));
 
     vec2 q = p / shape;
     float r = length(q);
     // White water, a little darker toward the rim, darkest on the near
     // (top left) side; the far side catches focused light.
-    float shade = 0.995 - 0.08 * smoothstep(0.55, 1.0, r) - 0.22 * smoothstep(0.88, 1.0, r);
+    float shade = 0.995 - (0.08 + 0.10 * small) * smoothstep(0.55 - 0.35 * small, 1.0, r)
+        - 0.22 * smoothstep(0.88 - 0.3 * small, 1.0, r);
     float far = clamp(dot(normalize(q + 1e-5), FAR), 0.0, 1.0);
-    shade += 0.14 * far * smoothstep(0.7, 1.0, r);
+    shade += 0.14 * far * smoothstep(0.7 - 0.2 * small, 1.0, r);
     float spec = 1.0 - smoothstep(0.0, 0.2, length((q - vec2(-0.40, -0.50)) * vec2(1.0, 1.4)));
     shade = mix(shade, 1.0, spec * 0.95);
     float caustic = 1.0 - smoothstep(0.0, 0.28, length((q - vec2(0.34, 0.56)) * vec2(1.0, 1.8)));
