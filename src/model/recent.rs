@@ -366,3 +366,22 @@ mod tests {
         assert!(ms < 300);
     }
 }
+
+#[cfg(test)]
+mod timing {
+    use super::*;
+
+    /// The worst case: pretend it's five days later, so nothing in Home is
+    /// new and the whole tree is walked.
+    #[test]
+    #[ignore = "times the real home folder; run by hand"]
+    fn recent_aged_home_under_300ms() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let later = SystemTime::now() + Duration::from_secs(5 * 24 * 3600);
+        let start = std::time::Instant::now();
+        let items = scan(&home, later);
+        let ms = start.elapsed().as_millis();
+        eprintln!("{} items in {ms} ms", items.len());
+        assert!(ms < 300);
+    }
+}

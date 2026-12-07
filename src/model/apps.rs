@@ -1,0 +1,441 @@
+//! Every app on the computer, from the `.desktop` files in the XDG data
+//! folders (system, Flatpak, the user's own).
+
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct App {
+    /// The desktop file id, e.g. `org.mozilla.firefox.desktop`.
+    pub id: String,
+    pub name: String,
+    pub exec: String,
+    pub icon: Option<String>,
+    /// Where its `.desktop` file is (marked seen when launched).
+    pub file: PathBuf,
+    /// When its `.desktop` file appeared: new apps glow.
+    pub born: SystemTime,
+}
+
+/// Our desktop's name, for `OnlyShowIn` / `NotShowIn`.
+const DESKTOP: &str = "meniscus";
+
+/// The folders holding `.desktop` files, most important first.
+pub fn app_dirs() -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".local/share"));
+    let mut dirs = vec![
+        data_home.join("applications"),
+        data_home.join("flatpak/exports/share/applications"),
+    ];
+    let data_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    for d in data_dirs.split(':').filter(|d| d.starts_with('/')) {
+        dirs.push(Path::new(d).join("applications"));
+    }
+    let flatpak = PathBuf::from("/var/lib/flatpak/exports/share/applications");
+    if !dirs.contains(&flatpak) {
+        dirs.push(flatpak);
+    }
+    dirs.dedup();
+    dirs
+}
+
+/// The apps in `dirs` (first dir wins for a duplicate id), sorted by name.
+pub fn load_apps(dirs: &[PathBuf]) -> Vec<App> {
+    let mut claimed = std::collections::HashSet::new();
+    let mut apps = Vec::new();
+    for dir in dirs {
+        let mut files = Vec::new();
+        collect_desktop_files(dir, dir, 0, &mut files);
+        files.sort();
+        for (id, file) in files {
+            // The first folder to have an id owns it, even when that entry
+            // hides the app.
+            if !claimed.insert(id.clone()) {
+                continue;
+            }
+            if let Some(app) = parse(&id, &file) {
+                apps.push(app);
+            }
+        }
+    }
+    apps.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    apps
+}
+
+fn collect_desktop_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, PathBuf)>) {
+    let Ok(read) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for item in read.flatten() {
+        let path = item.path();
+        if path.is_dir() {
+            if depth < 4 {
+                collect_desktop_files(root, &path, depth + 1, out);
+            }
+        } else if path.extension().is_some_and(|e| e == "desktop") {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let id = rel.to_string_lossy().replace('/', "-");
+            out.push((id, path));
+        }
+    }
+}
+
+/// One `.desktop` file, if it's an app meant to be shown here.
+fn parse(id: &str, file: &Path) -> Option<App> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut in_entry = false;
+    let mut keys = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            keys.entry(k.trim().to_string())
+                .or_insert_with(|| v.trim().to_string());
+        }
+    }
+    let yes = |k: &str| keys.get(k).is_some_and(|v| v == "true");
+    let list_has = |k: &str| {
+        keys.get(k)
+            .is_some_and(|v| v.split(';').any(|d| d.eq_ignore_ascii_case(DESKTOP)))
+    };
+    if keys.get("Type").map(String::as_str) != Some("Application")
+        || yes("NoDisplay")
+        || yes("Hidden")
+        || (keys.contains_key("OnlyShowIn") && !list_has("OnlyShowIn"))
+        || list_has("NotShowIn")
+    {
+        return None;
+    }
+    let exec = keys.get("Exec").filter(|e| !e.is_empty())?.clone();
+    let name = keys.get("Name").filter(|n| !n.is_empty())?.clone();
+    let born = std::fs::metadata(file)
+        .map(|m| super::tree::born(&m))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    Some(App {
+        id: id.to_string(),
+        name,
+        exec,
+        icon: keys.get("Icon").filter(|i| !i.is_empty()).cloned(),
+        file: file.to_path_buf(),
+        born,
+    })
+}
+
+/// The program and arguments for an `Exec=` line, with field codes
+/// (`%f`, `%u`, …) dropped and quoting undone. `None` if empty.
+pub fn exec_command(exec: &str) -> Option<(String, Vec<String>)> {
+    // Split into arguments: double quotes group, and inside them a
+    // backslash escapes the next character.
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut in_arg = false;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                in_arg = true;
+            }
+            '\\' if quoted => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_arg {
+                    args.push(std::mem::take(&mut cur));
+                    in_arg = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                in_arg = true;
+            }
+        }
+    }
+    if in_arg {
+        args.push(cur);
+    }
+    // Field codes: a whole-argument code is dropped; "%%" is a percent.
+    const CODES: &[&str] = &[
+        "%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m",
+    ];
+    let mut args: Vec<String> = args
+        .into_iter()
+        .filter(|a| !CODES.contains(&a.as_str()))
+        .map(|a| a.replace("%%", "%"))
+        .collect();
+    if args.is_empty() {
+        return None;
+    }
+    let program = args.remove(0);
+    Some((program, args))
+}
+
+/// The file for an icon name: an absolute path as is, else the biggest
+/// match in the hicolor theme or pixmaps.
+pub fn find_icon(name: &str) -> Option<PathBuf> {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let bases = [
+        home.join(".local/share/icons"),
+        home.join(".local/share/flatpak/exports/share/icons"),
+        PathBuf::from("/var/lib/flatpak/exports/share/icons"),
+        PathBuf::from("/usr/share/icons"),
+    ];
+    const SIZES: &[&str] = &[
+        "scalable", "512x512", "256x256", "128x128", "96x96", "64x64", "48x48",
+    ];
+    let stem = name.trim_end_matches(".png").trim_end_matches(".svg");
+    for base in &bases {
+        for size in SIZES {
+            for ext in ["svg", "png"] {
+                let p = base.join(format!("hicolor/{size}/apps/{stem}.{ext}"));
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    ["png", "svg"]
+        .iter()
+        .map(|ext| PathBuf::from(format!("/usr/share/pixmaps/{stem}.{ext}")))
+        .find(|p| p.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(dir: &Path, name: &str, text: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(name), text).unwrap();
+    }
+
+    const FIREFOX: &str = "[Desktop Entry]\nType=Application\nName=Firefox\nName[de]=Feuerfuchs\nExec=firefox %u\nIcon=firefox\n\n[Desktop Action new-window]\nName=New Window\nExec=firefox --new-window\n";
+
+    #[test]
+    fn parses_name_exec_icon() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "firefox.desktop", FIREFOX);
+        let apps = load_apps(&[d.path().to_path_buf()]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "firefox.desktop");
+        assert_eq!(apps[0].name, "Firefox");
+        assert_eq!(apps[0].exec, "firefox %u");
+        assert_eq!(apps[0].icon.as_deref(), Some("firefox"));
+        assert_eq!(apps[0].file, d.path().join("firefox.desktop"));
+    }
+
+    #[test]
+    fn skips_nodisplay_hidden_and_non_apps() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        write(
+            p,
+            "a.desktop",
+            "[Desktop Entry]\nType=Application\nName=A\nExec=a\nNoDisplay=true\n",
+        );
+        write(
+            p,
+            "b.desktop",
+            "[Desktop Entry]\nType=Application\nName=B\nExec=b\nHidden=true\n",
+        );
+        write(
+            p,
+            "c.desktop",
+            "[Desktop Entry]\nType=Link\nName=C\nURL=x\n",
+        );
+        write(
+            p,
+            "d.desktop",
+            "[Desktop Entry]\nType=Application\nName=D\n",
+        );
+        write(
+            p,
+            "e.desktop",
+            "[Desktop Entry]\nType=Application\nName=E\nExec=e\n",
+        );
+        write(
+            p,
+            "notes.txt",
+            "[Desktop Entry]\nType=Application\nName=F\nExec=f\n",
+        );
+        let names: Vec<String> = load_apps(&[p.to_path_buf()])
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["E"]);
+    }
+
+    #[test]
+    fn user_dir_wins_duplicate_id() {
+        let user = tempfile::tempdir().unwrap();
+        let sys = tempfile::tempdir().unwrap();
+        write(
+            user.path(),
+            "x.desktop",
+            "[Desktop Entry]\nType=Application\nName=Mine\nExec=x\n",
+        );
+        write(
+            sys.path(),
+            "x.desktop",
+            "[Desktop Entry]\nType=Application\nName=System\nExec=x\n",
+        );
+        let apps = load_apps(&[user.path().to_path_buf(), sys.path().to_path_buf()]);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "Mine");
+    }
+
+    #[test]
+    fn user_hidden_entry_hides_system_one() {
+        let user = tempfile::tempdir().unwrap();
+        let sys = tempfile::tempdir().unwrap();
+        write(
+            user.path(),
+            "x.desktop",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\nHidden=true\n",
+        );
+        write(
+            sys.path(),
+            "x.desktop",
+            "[Desktop Entry]\nType=Application\nName=X\nExec=x\n",
+        );
+        assert!(load_apps(&[user.path().to_path_buf(), sys.path().to_path_buf()]).is_empty());
+    }
+
+    #[test]
+    fn ignores_action_groups() {
+        let d = tempfile::tempdir().unwrap();
+        write(d.path(), "f.desktop", FIREFOX);
+        assert_eq!(load_apps(&[d.path().to_path_buf()])[0].exec, "firefox %u");
+    }
+
+    #[test]
+    fn sorted_by_name_ignoring_case() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "1.desktop",
+            "[Desktop Entry]\nType=Application\nName=zed\nExec=z\n",
+        );
+        write(
+            d.path(),
+            "2.desktop",
+            "[Desktop Entry]\nType=Application\nName=Alpha\nExec=a\n",
+        );
+        write(
+            d.path(),
+            "3.desktop",
+            "[Desktop Entry]\nType=Application\nName=beta\nExec=b\n",
+        );
+        let names: Vec<String> = load_apps(&[d.path().to_path_buf()])
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["Alpha", "beta", "zed"]);
+    }
+
+    #[test]
+    fn subfolder_ids_use_dashes() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            &d.path().join("kde"),
+            "app.desktop",
+            "[Desktop Entry]\nType=Application\nName=K\nExec=k\n",
+        );
+        assert_eq!(
+            load_apps(&[d.path().to_path_buf()])[0].id,
+            "kde-app.desktop"
+        );
+    }
+
+    #[test]
+    fn exec_strips_field_codes() {
+        assert_eq!(exec_command("firefox %u"), Some(("firefox".into(), vec![])));
+        assert_eq!(
+            exec_command("sh -c \"echo %%\""),
+            Some(("sh".into(), vec!["-c".into(), "echo %".into()]))
+        );
+        assert_eq!(
+            exec_command("\"/opt/My App/run\" --x %F"),
+            Some(("/opt/My App/run".into(), vec!["--x".into()]))
+        );
+        assert_eq!(
+            exec_command(r#"sh -c "say \"hi\"""#),
+            Some(("sh".into(), vec!["-c".into(), "say \"hi\"".into()]))
+        );
+        assert_eq!(exec_command("  %U "), None);
+    }
+
+    #[test]
+    fn invalid_utf8_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(
+            d.path().join("bad.desktop"),
+            b"[Desktop Entry]\nName=\xff\nExec=x\nType=Application\n",
+        )
+        .unwrap();
+        assert!(load_apps(&[d.path().to_path_buf()]).is_empty());
+    }
+
+    #[test]
+    fn only_show_in_other_desktop_skipped() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path();
+        write(
+            p,
+            "kde.desktop",
+            "[Desktop Entry]\nType=Application\nName=K\nExec=k\nOnlyShowIn=KDE;\n",
+        );
+        write(
+            p,
+            "ours.desktop",
+            "[Desktop Entry]\nType=Application\nName=O\nExec=o\nOnlyShowIn=KDE;meniscus;\n",
+        );
+        write(
+            p,
+            "not.desktop",
+            "[Desktop Entry]\nType=Application\nName=N\nExec=n\nNotShowIn=meniscus;\n",
+        );
+        let names: Vec<String> = load_apps(&[p.to_path_buf()])
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["O"]);
+    }
+
+    #[test]
+    fn absolute_icon_path_kept() {
+        let d = tempfile::tempdir().unwrap();
+        let icon = d.path().join("i.png");
+        fs::write(&icon, "").unwrap();
+        assert_eq!(find_icon(icon.to_str().unwrap()), Some(icon));
+        assert_eq!(find_icon("/nope/missing.png"), None);
+    }
+}
