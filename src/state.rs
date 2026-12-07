@@ -17,8 +17,12 @@ use crate::{
         trash::Trash,
         tree::{Kind, list_dir, peek_names},
     },
+    portal::pick::Answer,
     worker::Report,
 };
+
+mod picker;
+pub use picker::{Control, Picking};
 
 /// How long zooming in or out takes.
 pub const ZOOM_TIME: Duration = Duration::from_millis(420);
@@ -101,6 +105,8 @@ pub enum Action {
     Dismiss,
     /// The Escape key.
     Escape,
+    /// One of the picker's controls.
+    Control(Control),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,6 +118,8 @@ pub enum Effect {
     Run(Job),
     /// Put this text on the clipboard.
     Copy(String),
+    /// The picker is done: answer and close.
+    Finish(Answer),
 }
 
 /// Something carried.
@@ -232,6 +240,8 @@ pub struct State {
     /// A short note shown until the next click.
     pub message: Option<String>,
     pub busy: Option<Busy>,
+    /// Picker mode: what the app asked for.
+    pub picker: Option<Picking>,
     cache: Option<Cached>,
     /// What the last frame showed: clicks name items by their place in it.
     drawn: Option<(Place, Contents)>,
@@ -279,6 +289,7 @@ impl State {
             ask: None,
             message: None,
             busy: None,
+            picker: None,
             cache: None,
             drawn: None,
             stale: false,
@@ -343,6 +354,17 @@ impl State {
     }
 
     fn list(&self, place: &Place, now: SystemTime) -> Contents {
+        let mut c = self.list_place(place, now);
+        if self.picker.is_some() {
+            if *place == Place::Home {
+                self.picker_home(&mut c, now);
+            }
+            self.picker_keep(&mut c);
+        }
+        c
+    }
+
+    fn list_place(&self, place: &Place, now: SystemTime) -> Contents {
         match place {
             Place::Home => {
                 let mut c = self.list_folder(&self.home, now);
@@ -641,6 +663,9 @@ impl State {
         if !matches!(a, Action::Scroll(_)) {
             self.message = None;
         }
+        if let Some(effect) = self.picker_action(&a, now) {
+            return effect;
+        }
         match a {
             // Still zooming: a double-click's second click must not fall
             // into whatever is under the pointer now.
@@ -785,6 +810,7 @@ impl State {
                 self.typing = None;
                 Effect::Redraw
             }
+            Action::Control(_) => Effect::None,
             Action::Escape => {
                 if self.typing.take().is_some() || self.bubble.take().is_some() {
                     Effect::Redraw

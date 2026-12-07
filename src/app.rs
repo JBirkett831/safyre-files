@@ -140,6 +140,7 @@ impl App {
                 }
                 self.redraw();
             }
+            Effect::Finish(_) => {}
             Effect::Copy(text) => {
                 spawn("wl-copy", &["--".into(), text]);
                 self.redraw();
