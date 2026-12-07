@@ -19,6 +19,8 @@ pub struct App {
     pub born: SystemTime,
     /// Runs in a terminal (`Terminal=true`).
     pub terminal: bool,
+    /// A Flatpak's app id (`X-Flatpak=`).
+    pub flatpak: Option<String>,
 }
 
 /// The terminal that terminal apps run in.
@@ -230,6 +232,7 @@ fn parse(id: &str, file: &Path) -> Option<App> {
         file: file.to_path_buf(),
         born,
         terminal,
+        flatpak: keys.get("X-Flatpak").filter(|f| !f.is_empty()).cloned(),
     })
 }
 
@@ -340,6 +343,7 @@ mod tests {
             file: PathBuf::from(format!("/a/{id}")),
             born: SystemTime::now(),
             terminal: false,
+            flatpak: None,
         }
     }
 

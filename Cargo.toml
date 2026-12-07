@@ -15,7 +15,7 @@ fontdue = "0.9.5"
 resvg = "0.45"
 png = "0.17"
 anyhow = "1"
-rustix = { version = "1", features = ["fs", "stdio"] }
+rustix = { version = "1", features = ["fs", "stdio", "process"] }
 zbus = "5"
 async-process = "2"
 futures-lite = "2"

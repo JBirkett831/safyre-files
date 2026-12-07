@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod glow;
 pub mod groups;
+pub mod install;
 pub mod layout;
 pub mod mime;
 pub mod ops;

@@ -1329,6 +1329,7 @@ mod tests {
             file: PathBuf::from(format!("/usr/share/applications/{name}.desktop")),
             born: SystemTime::UNIX_EPOCH,
             terminal: false,
+            flatpak: None,
         }
     }
 
