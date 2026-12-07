@@ -199,6 +199,7 @@ impl Renderer {
                     glow,
                     icon,
                     alpha,
+                    ..
                 } => {
                     self.set(1, (*x, *y), (r + 22.0, r + 22.0), (*r, *r), *glow, *alpha);
                     self.quad();
@@ -211,6 +212,7 @@ impl Renderer {
                         self.quad();
                     }
                 }
+                Item::Pill { .. } | Item::Spot { .. } => {}
                 Item::Label {
                     x,
                     y,

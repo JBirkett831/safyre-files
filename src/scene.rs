@@ -6,10 +6,11 @@ use std::time::SystemTime;
 use crate::{
     model::{
         layout::{Oval, Slot, layout},
-        place::{Ring, visible_rings},
+        ops::Clash,
+        place::{Place, Ring, visible_rings},
         tree::truncate_label,
     },
-    state::State,
+    state::{Choice, Naming, State},
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,8 +32,20 @@ pub enum Item {
         r: f32,
         glow: f32,
         icon: Option<String>,
+        selected: bool,
         alpha: f32,
     },
+    /// A white rounded backing for a bubble, question, field or the
+    /// cluster: centre and size.
+    Pill {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+    },
+    /// The "put in" spot on a drop's lower rim.
+    Spot { x: f32, y: f32, r: f32, alpha: f32 },
     /// A place you came through, around the one you're in.
     Ring {
         cx: f32,
@@ -64,6 +77,44 @@ pub enum Target {
     File(usize),
     Ring(usize),
     Empty,
+    /// A folder drop's name: picks it up.
+    Name(usize),
+    /// A folder drop's "put in" spot.
+    PutIn(usize),
+    /// One of the carried beads in the cluster.
+    Carried(usize),
+    Menu(Menu),
+    Choice(Choice),
+    Answer(Clash),
+    ForAll,
+    /// The field being typed in.
+    Field,
+    /// Outside an open bubble or field: closes it.
+    Dismiss,
+    /// Outside a question that must be answered: nothing.
+    Block,
+}
+
+/// What can be done with what is carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Menu {
+    Rename,
+    PutBack,
+    Trash,
+    CopyPath,
+    LetGo,
+}
+
+impl Menu {
+    pub fn label(self) -> &'static str {
+        match self {
+            Menu::Rename => "Rename",
+            Menu::PutBack => "Put back",
+            Menu::Trash => "Trash",
+            Menu::CopyPath => "Copy path",
+            Menu::LetGo => "Let go",
+        }
+    }
 }
 
 /// A clickable area.
@@ -130,6 +181,9 @@ pub const TITLE_SIZE: f32 = 15.0;
 pub const RING_LABEL_SIZE: f32 = 11.0;
 pub const BEAD_R: f32 = 11.0;
 pub const BEAD_LABEL_SIZE: f32 = 10.5;
+pub const UI_SIZE: f32 = 11.5;
+/// Overlays keep this far inside the frame oval.
+const SNUG: f32 = 0.95;
 
 /// Roughly how many characters of Inter fit in `w` at `size`.
 pub fn chars_for(w: f32, size: f32) -> usize {
@@ -256,6 +310,8 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
         )
     };
 
+    let carrying = !state.selection.is_empty();
+    let mut rename_at = None;
     for p in &lay.items {
         let (x, y) = z(p.x, p.y);
         match p.slot {
@@ -268,7 +324,7 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     w: dw,
                     h: dh,
                     glow: f.glow,
-                    selected: false,
+                    selected: state.is_picked(f),
                     alpha,
                 });
                 let top = y - dh * 0.18;
@@ -300,6 +356,40 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     },
                     Target::Folder(p.index),
                 ));
+                let name_h = NAME_SIZE * 1.7 * scale;
+                scene.targets.push((
+                    Area::Rect {
+                        x: x - dw * 0.4,
+                        y: top - name_h / 2.0,
+                        w: dw * 0.8,
+                        h: name_h,
+                    },
+                    Target::Name(p.index),
+                ));
+                if let Some(Naming::Rename(path)) = state.typing.as_ref().map(|t| &t.what)
+                    && f.path.as_ref() == Some(path)
+                {
+                    rename_at = Some((x, top, dw.max(150.0)));
+                }
+                if carrying && state.accepts(f) {
+                    let (sx, sy, r) = (x, y + dh * 0.5, SPOT_R * scale);
+                    scene.items.push(Item::Spot {
+                        x: sx,
+                        y: sy,
+                        r,
+                        alpha,
+                    });
+                    let hr = r + 5.0;
+                    scene.targets.push((
+                        Area::Rect {
+                            x: sx - hr,
+                            y: sy - hr,
+                            w: hr * 2.0,
+                            h: hr * 2.0,
+                        },
+                        Target::PutIn(p.index),
+                    ));
+                }
             }
             Slot::Bead => {
                 let j = p.index - nf;
@@ -314,8 +404,14 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     r: BEAD_R * scale * if icon.is_some() { 1.3 } else { 1.0 },
                     glow: f.glow,
                     icon,
+                    selected: state.is_picked(f),
                     alpha,
                 });
+                if let Some(Naming::Rename(path)) = state.typing.as_ref().map(|t| &t.what)
+                    && f.path.as_ref() == Some(path)
+                {
+                    rename_at = Some((x, y + 12.0 * scale, (p.w * scale).max(150.0)));
+                }
                 scene.items.push(label(
                     x,
                     y + 12.0 * scale,
@@ -357,7 +453,307 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
             alpha,
         ));
     }
+    let frame = Oval {
+        cx,
+        cy,
+        rx: frx,
+        ry: fry,
+    };
+    overlays(state, &mut scene, frame, rename_at);
     scene
+}
+
+/// The "put in" spot's radius.
+const SPOT_R: f32 = 7.0;
+const ROW: f32 = 24.0;
+
+/// Rough width of `text` at `size`.
+fn text_w(text: &str, size: f32) -> f32 {
+    text.chars().count() as f32 * size * 0.56
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> Area {
+    Area::Rect {
+        x: x - w / 2.0,
+        y: y - h / 2.0,
+        w,
+        h,
+    }
+}
+
+/// Whether a `w`×`h` box centred at (x, y) lies inside `o` shrunk by SNUG.
+fn box_inside(o: Oval, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let snug = Oval {
+        rx: o.rx * SNUG,
+        ry: o.ry * SNUG,
+        ..o
+    };
+    [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)]
+        .iter()
+        .all(|(sx, sy)| snug.contains(x + sx * w / 2.0, y + sy * h / 2.0))
+}
+
+/// Move a box toward the oval's middle until it fits; shrink it if even the
+/// middle is too small. Returns its centre and width.
+fn fit(o: Oval, x: f32, y: f32, w: f32, h: f32) -> (f32, f32, f32) {
+    let mut w = w.min(o.rx * 2.0 * SNUG * 0.9);
+    loop {
+        for k in 0..=20 {
+            let t = 1.0 - k as f32 / 20.0;
+            let (px, py) = (o.cx + (x - o.cx) * t, o.cy + (y - o.cy) * t);
+            if box_inside(o, px, py, w, h) {
+                return (px, py, w);
+            }
+        }
+        if w < 40.0 {
+            return (o.cx, o.cy, w);
+        }
+        w *= 0.85;
+    }
+}
+
+/// The lowest spot (centred across) where a `w`×`h` box fits.
+fn fit_low(o: Oval, w: f32, h: f32) -> (f32, f32, f32) {
+    let (rx, ry) = (o.rx * SNUG, o.ry * SNUG);
+    let w = w.min(rx * 2.0 * 0.9);
+    let t = (w / 2.0 / rx).min(1.0);
+    let y = o.cy + ry * (1.0 - t * t).sqrt() - h / 2.0;
+    fit(o, o.cx, y, w, h)
+}
+
+fn choice_label(c: Choice, in_trash: bool) -> &'static str {
+    match c {
+        Choice::OneByOne if in_trash => "Throw away here",
+        Choice::OneByOne => "One by one",
+        Choice::AsOneDrop => "As one drop…",
+        Choice::CopyHere => "Copy here",
+        Choice::NewDrop => "New drop…",
+    }
+}
+
+/// The cluster, its menu, messages, and whatever is open on top.
+fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f32, f32, f32)>) {
+    let ui = |x, y, text: &str, max_w, grey| label(x, y, text, UI_SIZE, 1.0, max_w, grey, 1.0);
+    let mut top_of_low = frame.cy + frame.ry * SNUG;
+
+    // The cluster: what is carried, at the bottom of the oval.
+    let carried = &state.selection;
+    if !carried.is_empty() || state.busy.is_some() {
+        let menu = menu(state);
+        let rows = if carried.is_empty() { 1.0 } else { 2.0 };
+        let (px, py, pw) = fit_low(frame, 330.0, ROW * rows + 8.0);
+        let ph = ROW * rows + 8.0;
+        scene.items.push(Item::Pill {
+            x: px,
+            y: py,
+            w: pw,
+            h: ph,
+            alpha: 1.0,
+        });
+        top_of_low = py - ph / 2.0;
+        let row1 = py - ph / 2.0 + 4.0 + ROW / 2.0;
+        let mut text = if carried.is_empty() {
+            String::new()
+        } else {
+            format!("{} carried", carried.len())
+        };
+        if let Some(b) = &state.busy {
+            let busy = format!("{} {}%", b.verb, (b.progress * 100.0).round() as u32);
+            text = if text.is_empty() {
+                busy
+            } else {
+                format!("{text} · {busy}")
+            };
+        }
+        let shown = carried.len().min(5);
+        let pitch = 16.0;
+        let beads_w = shown as f32 * pitch;
+        let tw = text_w(&text, UI_SIZE).min(pw - beads_w - 24.0);
+        let left = px - (beads_w + 8.0 + tw) / 2.0;
+        for (i, _) in carried.iter().take(shown).enumerate() {
+            let bx = left + pitch * (i as f32 + 0.5);
+            scene.items.push(Item::Bead {
+                x: bx,
+                y: row1,
+                r: 6.0,
+                glow: 0.0,
+                icon: None,
+                selected: false,
+                alpha: 1.0,
+            });
+            scene
+                .targets
+                .push((rect(bx, row1, pitch, ROW), Target::Carried(i)));
+        }
+        scene.items.push(ui(
+            left + beads_w + 8.0 + tw / 2.0,
+            row1,
+            &text,
+            tw.max(10.0),
+            0.25,
+        ));
+        if !carried.is_empty() {
+            let row2 = row1 + ROW;
+            let cell = (pw - 16.0) / menu.len() as f32;
+            for (i, m) in menu.iter().enumerate() {
+                let mx = px - pw / 2.0 + 8.0 + cell * (i as f32 + 0.5);
+                scene.items.push(ui(mx, row2, m.label(), cell - 4.0, 0.1));
+                scene
+                    .targets
+                    .push((rect(mx, row2, cell, ROW), Target::Menu(*m)));
+            }
+        }
+    }
+
+    // A note, just above the cluster.
+    if let Some(msg) = &state.message {
+        let w = text_w(msg, UI_SIZE) + 28.0;
+        let (low_x, low_y, low_w) = fit_low(frame, w, ROW);
+        let (mx, my, mw) = if top_of_low < frame.cy + frame.ry * SNUG {
+            fit(frame, frame.cx, top_of_low - ROW / 2.0 - 6.0, w, ROW)
+        } else {
+            (low_x, low_y, low_w)
+        };
+        scene.items.push(Item::Pill {
+            x: mx,
+            y: my,
+            w: mw,
+            h: ROW,
+            alpha: 1.0,
+        });
+        scene.items.push(ui(mx, my, msg, mw - 16.0, 0.2));
+    }
+
+    // Whatever is open on top takes the clicks.
+    let mut modal: Vec<(Area, Target)> = Vec::new();
+    let mut under = Target::Dismiss;
+    let whole = Area::Rect {
+        x: frame.cx - frame.rx * 2.0,
+        y: frame.cy - frame.ry * 2.0,
+        w: frame.rx * 4.0,
+        h: frame.ry * 4.0,
+    };
+    if let Some(ask) = &state.ask {
+        under = Target::Block;
+        let many = ask.left() > 1;
+        let h = if many {
+            ROW * 3.0 + 16.0
+        } else {
+            ROW * 2.0 + 16.0
+        };
+        let (x, y, w) = fit(frame, frame.cx, frame.cy, 340.0, h);
+        scene.items.push(Item::Pill {
+            x,
+            y,
+            w,
+            h,
+            alpha: 1.0,
+        });
+        let r1 = y - h / 2.0 + 8.0 + ROW / 2.0;
+        let name = truncate_label(&ask.name(), chars_for(w - 140.0, UI_SIZE));
+        scene.items.push(ui(
+            x,
+            r1,
+            &format!("“{name}” is already there"),
+            w - 16.0,
+            0.1,
+        ));
+        let answers = [
+            (Clash::Replace, "Replace"),
+            (Clash::KeepBoth, "Keep both"),
+            (Clash::Skip, "Skip"),
+        ];
+        let cell = (w - 16.0) / 3.0;
+        for (i, (c, text)) in answers.iter().enumerate() {
+            let ax = x - w / 2.0 + 8.0 + cell * (i as f32 + 0.5);
+            scene.items.push(ui(ax, r1 + ROW, text, cell - 4.0, 0.1));
+            modal.push((rect(ax, r1 + ROW, cell, ROW), Target::Answer(*c)));
+        }
+        if many {
+            let text = format!(
+                "{} for all {}",
+                if ask.for_all { "●" } else { "○" },
+                ask.left()
+            );
+            scene
+                .items
+                .push(ui(x, r1 + ROW * 2.0, &text, w - 16.0, 0.35));
+            modal.push((rect(x, r1 + ROW * 2.0, w * 0.6, ROW), Target::ForAll));
+        }
+    } else if let Some(t) = &state.typing {
+        let (fx, fy, fw) = match (t.at, rename_at) {
+            (Some((x, y)), _) => (x, y, 180.0),
+            (None, Some(at)) => at,
+            (None, None) => (frame.cx, frame.cy, 180.0),
+        };
+        let h = ROW + 4.0;
+        let (x, y, w) = fit(frame, fx, fy, fw, h);
+        scene.items.push(Item::Pill {
+            x,
+            y,
+            w,
+            h,
+            alpha: 1.0,
+        });
+        let shown = format!("{}|", t.text);
+        // Keep the end (where you type) in view.
+        let room = chars_for(w - 16.0, UI_SIZE);
+        let shown = if shown.chars().count() > room {
+            let skip = shown.chars().count() - room + 1;
+            format!("…{}", shown.chars().skip(skip).collect::<String>())
+        } else {
+            shown
+        };
+        scene
+            .items
+            .push(label(x, y, &shown, UI_SIZE, 1.0, w - 8.0, 0.05, 1.0));
+        modal.push((rect(x, y, w, h), Target::Field));
+    } else if let Some(b) = &state.bubble {
+        let in_trash = *state.location.current() == Place::Trash;
+        let h = ROW * b.choices.len() as f32 + 10.0;
+        let (x, y, w) = fit(frame, b.x, b.y, 140.0, h);
+        scene.items.push(Item::Pill {
+            x,
+            y,
+            w,
+            h,
+            alpha: 1.0,
+        });
+        for (i, c) in b.choices.iter().enumerate() {
+            let cy = y - h / 2.0 + 5.0 + ROW * (i as f32 + 0.5);
+            scene
+                .items
+                .push(ui(x, cy, choice_label(*c, in_trash), w - 12.0, 0.1));
+            modal.push((rect(x, cy, w, ROW), Target::Choice(*c)));
+        }
+    } else {
+        return;
+    }
+    scene.targets.clear();
+    scene.targets.push((whole, under));
+    scene.targets.extend(modal);
+}
+
+/// The actions offered for what is carried.
+fn menu(state: &State) -> Vec<Menu> {
+    let mut m = Vec::new();
+    let one_here = match state.selection.as_slice() {
+        [p] => !p.app && p.path.parent().is_some() && p.path.parent() == state.here().as_deref(),
+        _ => false,
+    };
+    if one_here {
+        m.push(Menu::Rename);
+    }
+    let in_trash = |p: &std::path::Path| p.starts_with(state.trash.root());
+    if state.selection.iter().any(|p| in_trash(&p.path)) {
+        m.push(Menu::PutBack);
+    }
+    if state.selection.iter().any(|p| !p.app && !in_trash(&p.path)) {
+        m.push(Menu::Trash);
+    }
+    m.push(Menu::CopyPath);
+    m.push(Menu::LetGo);
+    m
 }
 
 pub fn hit(scene: &Scene, x: f32, y: f32) -> Target {
@@ -366,7 +762,13 @@ pub fn hit(scene: &Scene, x: f32, y: f32) -> Target {
         .targets
         .iter()
         .rev()
-        .filter(|(_, t)| !(cut && matches!(t, Target::Folder(_) | Target::File(_))))
+        .filter(|(_, t)| {
+            !(cut
+                && matches!(
+                    t,
+                    Target::Folder(_) | Target::File(_) | Target::Name(_) | Target::PutIn(_)
+                ))
+        })
         .find(|(a, _)| a.contains(x, y))
         .map_or(Target::Empty, |(_, t)| *t)
 }
@@ -374,7 +776,7 @@ pub fn hit(scene: &Scene, x: f32, y: f32) -> Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{place::Place, seen::Seen};
+    use crate::model::{ops::Clash, place::Place, seen::Seen};
     use std::fs;
 
     fn state(home: &std::path::Path) -> State {
@@ -495,7 +897,7 @@ mod tests {
                     Item::Bead { x, y, .. } | Item::Label { x, y, .. } => {
                         assert!(inside(*x, *y), "{item:?}")
                     }
-                    Item::Ring { .. } | Item::Clip(_) => {}
+                    Item::Ring { .. } | Item::Clip(_) | Item::Pill { .. } | Item::Spot { .. } => {}
                 }
             }
         }
@@ -617,5 +1019,305 @@ mod tests {
             i,
             Item::Label { text, .. } if text == "Can't open this folder"
         )));
+    }
+
+    // ---- F2 ----
+
+    use crate::state::{Action, Choice};
+
+    fn targets_of(scene: &Scene, want: impl Fn(&Target) -> bool) -> Vec<(Area, Target)> {
+        scene
+            .targets
+            .iter()
+            .filter(|(_, t)| want(t))
+            .copied()
+            .collect()
+    }
+
+    fn centre(a: &Area) -> (f32, f32) {
+        match *a {
+            Area::Rect { x, y, w, h } => (x + w / 2.0, y + h / 2.0),
+            Area::Band { cx, cy, .. } => (cx, cy),
+        }
+    }
+
+    fn folder_named(s: &mut State, name: &str) -> usize {
+        s.contents(settled())
+            .folders
+            .iter()
+            .position(|f| f.name == name)
+            .unwrap()
+    }
+
+    #[test]
+    fn name_click_targets_pick() {
+        let d = home();
+        let mut s = state(d.path());
+        let scene = build(&mut s, W, H, settled());
+        let docs = folder_named(&mut s, "Documents");
+        let names = targets_of(&scene, |t| *t == Target::Name(docs));
+        assert_eq!(names.len(), 1);
+        let (x, y) = centre(&names[0].0);
+        assert_eq!(hit(&scene, x, y), Target::Name(docs));
+        // The drop's middle still zooms.
+        let drop = targets_of(&scene, |t| *t == Target::Folder(docs));
+        let Area::Rect { x, y, w, h } = drop[0].0 else {
+            panic!()
+        };
+        assert_eq!(hit(&scene, x + w / 2.0, y + h * 0.75), Target::Folder(docs));
+    }
+
+    #[test]
+    fn picked_items_drawn_selected() {
+        let d = home();
+        let mut s = state(d.path());
+        let docs = folder_named(&mut s, "Documents");
+        s.on_action(Action::PickFolder(docs), settled());
+        s.on_action(Action::PickFile(0), settled());
+        let scene = build(&mut s, W, H, settled());
+        let selected_drops = scene
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Drop { selected: true, .. }))
+            .count();
+        let selected_beads = scene
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Bead { selected: true, .. }))
+            .count();
+        assert_eq!(selected_drops, 1);
+        // The file's own bead, plus none of the cluster's.
+        assert_eq!(selected_beads, 1);
+    }
+
+    #[test]
+    fn cluster_shows_count_and_unpicks() {
+        let d = home();
+        let mut s = state(d.path());
+        assert!(
+            targets_of(&build(&mut s, W, H, settled()), |t| matches!(
+                t,
+                Target::Carried(_)
+            ))
+            .is_empty()
+        );
+        let docs = folder_named(&mut s, "Documents");
+        s.on_action(Action::PickFolder(docs), settled());
+        s.on_action(Action::PickFile(0), settled());
+        let scene = build(&mut s, W, H, settled());
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Label { text, .. } if text == "2 carried"))
+        );
+        let carried = targets_of(&scene, |t| matches!(t, Target::Carried(_)));
+        assert_eq!(carried.len(), 2);
+        let (x, y) = centre(&carried[1].0);
+        assert_eq!(hit(&scene, x, y), Target::Carried(1));
+        let menu = targets_of(&scene, |t| matches!(t, Target::Menu(_)));
+        let kinds: Vec<Target> = menu.iter().map(|(_, t)| *t).collect();
+        assert!(kinds.contains(&Target::Menu(Menu::LetGo)));
+        assert!(kinds.contains(&Target::Menu(Menu::Trash)));
+        assert!(kinds.contains(&Target::Menu(Menu::CopyPath)));
+        assert!(!kinds.contains(&Target::Menu(Menu::Rename)), "two picked");
+        for (a, t) in &menu {
+            let (x, y) = centre(a);
+            assert_eq!(hit(&scene, x, y), *t);
+        }
+    }
+
+    #[test]
+    fn put_in_spots_only_while_carrying() {
+        let d = home();
+        let mut s = state(d.path());
+        let spots = |scene: &Scene| {
+            scene
+                .items
+                .iter()
+                .filter(|i| matches!(i, Item::Spot { .. }))
+                .count()
+        };
+        assert_eq!(spots(&build(&mut s, W, H, settled())), 0);
+        s.on_action(Action::PickFile(0), settled());
+        let scene = build(&mut s, W, H, settled());
+        // Trash and Documents take things; Recent and Applications don't.
+        assert_eq!(spots(&scene), 2);
+        let docs = folder_named(&mut s, "Documents");
+        let put = targets_of(&scene, |t| *t == Target::PutIn(docs));
+        let (x, y) = centre(&put[0].0);
+        assert_eq!(hit(&scene, x, y), Target::PutIn(docs));
+    }
+
+    fn inside_frame(w: f32, h: f32, x: f32, y: f32) -> bool {
+        let (rx, ry) = (w / 2.0 * FRAME, h / 2.0 * FRAME);
+        ((x - w / 2.0) / rx).powi(2) + ((y - h / 2.0) / ry).powi(2) <= 1.0001
+    }
+
+    fn pills_inside(scene: &Scene, w: f32, h: f32) {
+        for item in &scene.items {
+            if let Item::Pill {
+                x, y, w: pw, h: ph, ..
+            } = item
+            {
+                for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    assert!(
+                        inside_frame(w, h, x + sx * pw / 2.0, y + sy * ph / 2.0),
+                        "{item:?} in {w}x{h}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bubble_inside_oval_even_at_the_edge() {
+        let d = home();
+        let mut s = state(d.path());
+        s.on_action(Action::PickFile(0), settled());
+        for (x, y) in [
+            (2.0, 2.0),
+            (W - 3.0, H / 2.0),
+            (W / 2.0, H - 1.0),
+            (W / 2.0, H / 2.0),
+        ] {
+            s.on_action(Action::EmptySpot(x, y), settled());
+            let scene = build(&mut s, W, H, settled());
+            pills_inside(&scene, W, H);
+            let choices = targets_of(&scene, |t| matches!(t, Target::Choice(_)));
+            assert_eq!(choices.len(), 3);
+            for (a, t) in &choices {
+                let (cx, cy) = centre(a);
+                assert_eq!(hit(&scene, cx, cy), *t);
+            }
+        }
+    }
+
+    #[test]
+    fn clash_question_has_choices() {
+        let d = home();
+        fs::write(d.path().join("Documents/todo.txt"), "old").unwrap();
+        let mut s = state(d.path());
+        s.on_action(Action::PickFile(0), settled());
+        let docs = folder_named(&mut s, "Documents");
+        s.on_action(Action::PutIn(docs), settled());
+        assert!(s.ask.is_some());
+        let scene = build(&mut s, W, H, settled());
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Label { text, .. } if text.contains("todo.txt")))
+        );
+        let answers: Vec<Target> = targets_of(&scene, |t| matches!(t, Target::Answer(_)))
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                Target::Answer(Clash::Replace),
+                Target::Answer(Clash::KeepBoth),
+                Target::Answer(Clash::Skip)
+            ]
+        );
+        // Only one question: no "for all".
+        assert!(targets_of(&scene, |t| *t == Target::ForAll).is_empty());
+        pills_inside(&scene, W, H);
+    }
+
+    #[test]
+    fn modal_hides_other_targets() {
+        let d = home();
+        let mut s = state(d.path());
+        s.on_action(Action::EmptySpot(W / 2.0, H / 2.0), settled());
+        let scene = build(&mut s, W, H, settled());
+        assert!(
+            scene
+                .targets
+                .iter()
+                .all(|(_, t)| matches!(t, Target::Choice(_) | Target::Dismiss))
+        );
+        assert_eq!(hit(&scene, 3.0, 3.0), Target::Dismiss);
+        s.on_action(Action::Choose(Choice::NewDrop), settled());
+        s.on_action(Action::Type("Ideas".into()), settled());
+        let scene = build(&mut s, W, H, settled());
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Label { text, .. } if text == "Ideas|"))
+        );
+        assert!(
+            scene
+                .targets
+                .iter()
+                .all(|(_, t)| matches!(t, Target::Field | Target::Dismiss))
+        );
+    }
+
+    #[test]
+    fn rename_field_sits_on_the_item() {
+        let d = home();
+        let mut s = state(d.path());
+        s.on_action(Action::PickFile(0), settled());
+        s.on_action(Action::Rename, settled());
+        let scene = build(&mut s, W, H, settled());
+        let bead = scene
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Bead {
+                    x,
+                    y,
+                    selected: true,
+                    ..
+                } => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap();
+        let field = scene
+            .items
+            .iter()
+            .find_map(|i| match i {
+                Item::Label { x, y, text, .. } if text == "todo.txt|" => Some((*x, *y)),
+                _ => None,
+            })
+            .unwrap();
+        assert!((field.0 - bead.0).abs() < 1.0 && (field.1 - bead.1).abs() < 40.0);
+    }
+
+    #[test]
+    fn everything_inside_frame_while_carrying() {
+        let d = home();
+        for i in 0..12 {
+            fs::write(d.path().join(format!("f{i}")), "").unwrap();
+        }
+        let mut s = state(d.path());
+        for i in 0..7 {
+            s.on_action(Action::PickFile(i), settled());
+        }
+        s.message = Some("Something to say that is fairly long, to see it fit".into());
+        for (w, h) in [(W, H), (420.0, 380.0), (1600.0, 1000.0)] {
+            let scene = build(&mut s, w, h, settled());
+            pills_inside(&scene, w, h);
+            // A scrolling folder's contents are clipped at the oval; the
+            // overlays after the clip must fit by themselves.
+            let from = scene
+                .items
+                .iter()
+                .rposition(|i| matches!(i, Item::Clip(None)))
+                .map_or(0, |i| i + 1);
+            for item in &scene.items[from..] {
+                match item {
+                    Item::Bead { x, y, .. }
+                    | Item::Spot { x, y, .. }
+                    | Item::Label { x, y, .. } => {
+                        assert!(inside_frame(w, h, *x, *y), "{item:?} in {w}x{h}")
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }

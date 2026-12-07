@@ -153,7 +153,7 @@ impl App {
                 self.last_click = None;
                 self.act(Action::Open(i));
             }
-            Target::File(_) | Target::Empty => {}
+            _ => {}
         }
     }
 
