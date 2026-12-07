@@ -194,7 +194,7 @@ impl Renderer {
                     selected,
                 } => {
                     let (hw, hh) = (w / 2.0, h / 2.0);
-                    self.set(0, (*x, *y), (hw + 22.0, hh + 22.0), (hw, hh), *glow, *alpha);
+                    self.set(0, (*x, *y), (hw + 28.0, hh + 28.0), (hw, hh), *glow, *alpha);
                     self.selected(*selected);
                     self.quad();
                 }
@@ -207,7 +207,7 @@ impl Renderer {
                     alpha,
                     selected,
                 } => {
-                    self.set(1, (*x, *y), (r + 22.0, r + 22.0), (*r, *r), *glow, *alpha);
+                    self.set(1, (*x, *y), (r + 28.0, r + 28.0), (*r, *r), *glow, *alpha);
                     self.selected(*selected);
                     self.quad();
                     if let Some(name) = icon

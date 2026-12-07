@@ -33,14 +33,25 @@ float ell(vec2 p, vec2 r) {
     return (k - 1.0) / max(length(g), 1e-4);
 }
 
-// The soft grey halo of something new, outside its edge.
+// The halo of something new, outside its edge: a soft sapphire light,
+// not a darker shadow (a grey one couldn't be told from the shadow).
+const vec3 GLOW_RGB = vec3(0.16, 0.42, 0.96);
 float halo(float d) {
-    return glow * pulse * 0.24 * (1.0 - smoothstep(0.0, 18.0, d)) * step(0.0, d);
+    return glow * pulse * 0.55 * (1.0 - smoothstep(0.0, 24.0, d)) * step(0.0, d);
 }
+
 
 // The dark ring around something carried, just outside its edge.
 float picked(float d) {
     return selected * 0.72 * (1.0 - smoothstep(0.85, 0.85 + px, abs(d - 3.0)));
+}
+
+// The shadow (and carried ring) with the glow laid over it, outside the
+// edge (premultiplied).
+vec4 outside(float d, float shadow, float cover) {
+    vec4 dark = vec4(0.0, 0.0, 0.0, max(shadow, picked(d)));
+    vec4 light = vec4(GLOW_RGB, 1.0) * halo(d);
+    return (light + dark * (1.0 - light.a)) * (1.0 - cover);
 }
 
 const vec2 FAR = vec2(0.5446, 0.8387); // normalize(0.55, 0.85)
@@ -66,7 +77,7 @@ vec4 drop(vec2 p) {
     shade *= 1.0 - line;
 
     vec4 body = vec4(vec3(clamp(shade, 0.0, 1.0)), 1.0) * cover;
-    vec4 under = vec4(0.0, 0.0, 0.0, max(max(shadow, halo(d)), picked(d))) * (1.0 - cover);
+    vec4 under = outside(d, shadow, cover);
     return body + under;
 }
 
@@ -88,7 +99,7 @@ vec4 bead(vec2 p) {
     glass = mix(glass, vec4(1.0), spot * 0.85);
 
     float cover = clamp(0.5 - d / px, 0.0, 1.0);
-    vec4 under = vec4(0.0, 0.0, 0.0, max(max(shadow, halo(d)), picked(d))) * (1.0 - cover);
+    vec4 under = outside(d, shadow, cover);
     return glass * cover + under;
 }
 

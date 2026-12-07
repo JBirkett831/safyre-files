@@ -76,8 +76,30 @@ pub fn list_dir(dir: &Path, show_hidden: bool) -> io::Result<Vec<Entry>> {
 /// keeps no birth time.
 pub fn born(meta: &std::fs::Metadata) -> SystemTime {
     use std::os::unix::fs::MetadataExt;
-    meta.created().unwrap_or_else(|_| {
+    let t = meta.created().unwrap_or_else(|_| {
         SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(meta.ctime().max(0) as u64)
+    });
+    not_from_setup(t, home_born())
+}
+
+/// Things made this soon after Home itself came with the account (Music,
+/// Desktop, … on the first login): they are not new.
+const SETUP: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// `t`, or the epoch (old) if it falls within [`SETUP`] of Home's birth.
+fn not_from_setup(t: SystemTime, home: Option<SystemTime>) -> SystemTime {
+    match home {
+        Some(h) if t <= h + SETUP => SystemTime::UNIX_EPOCH,
+        _ => t,
+    }
+}
+
+/// When `$HOME` was made, read once.
+fn home_born() -> Option<SystemTime> {
+    static HOME: std::sync::OnceLock<Option<SystemTime>> = std::sync::OnceLock::new();
+    *HOME.get_or_init(|| {
+        let home = std::env::var_os("HOME")?;
+        std::fs::metadata(home).ok()?.created().ok()
     })
 }
 
@@ -128,6 +150,19 @@ pub fn truncate_label(name: &str, max_chars: usize) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn what_came_with_the_account_is_old() {
+        let h = |n: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(n * 3600);
+        let home = Some(h(100));
+        // Music, made 12 s after Home on the first login: old.
+        let music = h(100) + std::time::Duration::from_secs(12);
+        assert_eq!(not_from_setup(music, home), SystemTime::UNIX_EPOCH);
+        // A folder made an hour later is new as ever.
+        assert_eq!(not_from_setup(h(101), home), h(101));
+        // Home's own birth unknown: times are left alone.
+        assert_eq!(not_from_setup(music, None), music);
+    }
 
     fn names(dir: &Path, hidden: bool) -> Vec<String> {
         list_dir(dir, hidden)
