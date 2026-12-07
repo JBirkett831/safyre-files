@@ -37,11 +37,6 @@ pub fn check_name(name: &str) -> Result<(), &'static str> {
 }
 
 impl Groups {
-    pub fn default_path() -> PathBuf {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-        config_dir(&home).join("app-groups.tsv")
-    }
-
     /// No groups, saved to `file`.
     pub fn empty(file: &Path) -> Groups {
         Groups {
@@ -160,15 +155,6 @@ impl Groups {
         }
         Ok(())
     }
-}
-
-/// `$XDG_CONFIG_HOME/safyre-files` (else `~/.config/safyre-files`).
-pub fn config_dir(home: &Path) -> PathBuf {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| home.join(".config"))
-        .join("safyre-files")
 }
 
 #[cfg(test)]

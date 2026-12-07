@@ -159,6 +159,16 @@ impl Extract<'_> {
     }
 
     fn pull(&mut self, patterns: &[&str]) {
+        // Names from inside the AppImage never become options.
+        let patterns: Vec<&str> = patterns
+            .iter()
+            .copied()
+            .filter(|p| !p.starts_with('-'))
+            .collect();
+        if patterns.is_empty() {
+            return;
+        }
+        let patterns = &patterns[..];
         if !self.fallback {
             let mut args: Vec<std::ffi::OsString> = vec![
                 "-f".into(),
@@ -709,6 +719,29 @@ mod tests {
         );
         install(&file2, &paths2, &runner2, &mut |_| {}).unwrap();
         assert!(!paths2.appimages.join("icons").exists());
+    }
+
+    #[test]
+    fn names_inside_never_become_options() {
+        let (_d, paths, dl) = setup();
+        let file = dl.join("x.AppImage");
+        fs::write(&file, fake_elf(512, 1024)).unwrap();
+        let runner = FakeRunner::default();
+        extracts(
+            &runner,
+            vec![
+                ("x.desktop", Ok(b"[Desktop Entry]\nName=X\nIcon=-ls\n")),
+                ("-d", Ok(PNG)),
+            ],
+        );
+        install(&file, &paths, &runner, &mut |_| {}).unwrap();
+        let copy = paths.appimages.join("x.AppImage").into_os_string();
+        for c in runner.calls.lock().unwrap().iter() {
+            let after = c.args.iter().skip_while(|a| **a != copy).skip(1);
+            for a in after {
+                assert!(!a.to_string_lossy().starts_with('-'), "{}", c.line());
+            }
+        }
     }
 
     #[test]

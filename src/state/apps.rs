@@ -1,10 +1,7 @@
 //! Applications: your own drops in it, installers waiting in
 //! `~/Applications`, Install and Uninstall.
 
-use std::{
-    path::{Path, PathBuf},
-    time::SystemTime,
-};
+use std::{path::PathBuf, time::SystemTime};
 
 use super::{Contents, Effect, Naming, PEEK, Picked, Shown, State};
 use crate::model::{
@@ -346,11 +343,6 @@ impl State {
         self.settings = crate::model::install::Settings::load(&paths.settings());
         self.install_paths = paths;
         self.cache = None;
-    }
-
-    /// Whether `p` is in the real `~/Applications`.
-    pub fn in_installers(&self, p: &Path) -> bool {
-        p.parent() == Some(&*self.install_paths.installers)
     }
 
     /// The one carried installer, if that is what is carried.
@@ -921,7 +913,7 @@ mod tests {
         dir
     }
 
-    fn installed(id: &str, from: &Path) -> crate::model::install::Installed {
+    fn installed(id: &str, from: &std::path::Path) -> crate::model::install::Installed {
         crate::model::install::Installed {
             record: Some(Record {
                 kind: Installer::AppImage,
