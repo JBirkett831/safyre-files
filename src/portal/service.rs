@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use futures_lite::{AsyncReadExt, AsyncWriteExt};
+use futures_lite::{AsyncBufReadExt, AsyncWriteExt, StreamExt};
 use zbus::{
     ObjectServer, interface,
     zvariant::{OwnedObjectPath, OwnedValue},
@@ -73,19 +73,46 @@ impl Picker for ProcessPicker {
                 .spawn()
                 .map_err(|e| format!("can't start {}: {e}", program.display()))?;
             let mut stdin = child.stdin.take().ok_or("no stdin")?;
-            let mut stdout = child.stdout.take().ok_or("no stdout")?;
+            let stdout = child.stdout.take().ok_or("no stdout")?;
             // A picker that dies before reading is caught by its answer.
             let _ = stdin.write_all(pick.encode().as_bytes()).await;
             drop(stdin);
+            // Read until a complete answer: the window may still be closing.
+            let mut lines = futures_lite::io::BufReader::new(stdout).lines();
             let mut out = String::new();
-            stdout
-                .read_to_string(&mut out)
-                .await
-                .map_err(|e| format!("reading the picker's answer: {e}"))?;
+            while let Some(line) = lines.next().await {
+                let line = line.map_err(|e| format!("reading the picker's answer: {e}"))?;
+                out.push_str(&line);
+                out.push('\n');
+                if line == "end" && Answer::complete(&out) {
+                    let answer = Answer::decode(&out);
+                    linger(child);
+                    return answer;
+                }
+            }
             let status = child.status().await.map_err(|e| e.to_string())?;
             Answer::decode(&out).map_err(|e| format!("picker ({status}): {e}"))
         })
     }
+}
+
+/// How long a picker that has answered may take to close its window.
+const LINGER: Duration = Duration::from_secs(3);
+
+/// Let a picker that has answered finish closing; end it if it hangs.
+fn linger(mut child: async_process::Child) {
+    std::thread::spawn(move || {
+        futures_lite::future::block_on(futures_lite::future::or(
+            async {
+                let _ = child.status().await;
+            },
+            async {
+                async_io::Timer::after(LINGER).await;
+            },
+        ));
+        // Dropping it kills it if it is still there.
+        drop(child);
+    });
 }
 
 /// The request object at a request's handle: `Close` ends the picker.

@@ -289,7 +289,12 @@ fn cancel_is_response_1() {
 #[test]
 fn broken_picker_is_response_2() {
     let Some(bus) = bus() else { return };
-    for script in ["echo garbage", "exit 3", "printf 'ok\\n'", "kill -9 $$"] {
+    for script in [
+        "echo garbage",
+        "exit 3",
+        "printf 'ok\\nend\\n'",
+        "printf 'ok\\npath /a\\n'; kill -9 $$",
+    ] {
         let picker = ProcessPicker {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
@@ -318,7 +323,7 @@ fn process_picker_speaks_the_line_protocol() {
     let d = tempfile::tempdir().unwrap();
     let req = d.path().join("request");
     let script = format!(
-        "cat > '{}'; printf 'ok\\npath /h/a%%20b\\nfilter 0\\n'",
+        "cat > '{}'; echo 'libEGL warning: noise'; printf 'ok\\npath /h/a%%20b\\nfilter 0\\nend\\n'",
         req.display()
     );
     let _s = service(
@@ -529,4 +534,40 @@ fn leaves_when_idle_but_never_mid_request() {
     serving.join().unwrap().unwrap();
     let owner = dbus.name_has_owner(BUS_NAME.try_into().unwrap()).unwrap();
     assert!(!owner, "the name is free for the next start");
+}
+
+#[test]
+fn answered_at_once_even_if_the_picker_hangs_after() {
+    let Some(bus) = bus() else { return };
+    let d = tempfile::tempdir().unwrap();
+    let pidfile = d.path().join("pid");
+    // Answers, then hangs (as a stuck GPU teardown would).
+    let script = format!(
+        "echo $$ > '{}'; printf 'ok\\npath /h/a\\nend\\n'; exec sleep 30",
+        pidfile.display()
+    );
+    let _s = service(
+        &bus,
+        ProcessPicker {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+        },
+    );
+    let c = connect(&bus);
+    let start = Instant::now();
+    let (code, r) = call(&c, "OpenFile", "/r/hang", "", HashMap::new());
+    assert_eq!(code, 0);
+    assert_eq!(uris(&r), ["file:///h/a"]);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+    let pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Given a moment to leave by itself, then ended.
+    wait_for("the hung picker to be ended", || !alive(pid));
 }

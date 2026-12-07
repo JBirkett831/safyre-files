@@ -178,9 +178,10 @@ impl Pick {
 }
 
 impl Answer {
+    /// The answer as lines: `ok` / `cancel`, the paths and filter, `end`.
     pub fn encode(&self) -> String {
         match self {
-            Answer::Cancelled => "cancel\n".into(),
+            Answer::Cancelled => "cancel\nend\n".into(),
             Answer::Chosen { paths, filter } => {
                 let mut out = String::from("ok\n");
                 for p in paths {
@@ -189,42 +190,66 @@ impl Answer {
                 if let Some(i) = filter {
                     out.push_str(&format!("filter {i}\n"));
                 }
+                out.push_str("end\n");
                 out
             }
         }
     }
 
-    /// Read an answer. Anything unexpected is an error, never a choice.
+    /// Whether `text` holds a complete answer yet.
+    pub fn complete(text: &str) -> bool {
+        Answer::decode(text).is_ok()
+    }
+
+    /// Read the last complete answer in `text` (`ok`/`cancel` … `end`);
+    /// lines outside it (a library's chatter) are ignored. A block with
+    /// anything unexpected inside is no answer: never a wrong choice.
     pub fn decode(text: &str) -> Result<Answer, String> {
-        let mut lines = text.lines().filter(|l| !l.is_empty());
-        match lines.next() {
-            Some("cancel") => Ok(Answer::Cancelled),
-            Some("ok") => {
-                let mut paths = Vec::new();
-                let mut filter = None;
-                for l in lines {
-                    let (k, v) = l.split_once(' ').unwrap_or((l, ""));
-                    match k {
-                        "path" => {
-                            let p = PathBuf::from(dec_os(v)?);
-                            if !p.is_absolute() {
-                                return Err(format!("not an absolute path: {p:?}"));
-                            }
-                            paths.push(p);
-                        }
-                        "filter" => {
-                            filter = Some(v.parse().map_err(|_| format!("bad filter {v:?}"))?)
-                        }
-                        _ => return Err(format!("unexpected {l:?}")),
-                    }
-                }
-                if paths.is_empty() {
-                    return Err("nothing chosen".into());
-                }
-                Ok(Answer::Chosen { paths, filter })
+        let lines: Vec<&str> = text.lines().collect();
+        let mut last = Err("no answer".to_string());
+        for (i, l) in lines.iter().enumerate() {
+            if *l != "ok" && *l != "cancel" {
+                continue;
             }
-            other => Err(format!("no answer ({other:?})")),
+            let Some(len) = lines[i + 1..].iter().position(|l| *l == "end") else {
+                continue;
+            };
+            let block = Answer::block(l, &lines[i + 1..i + 1 + len]);
+            if block.is_ok() || last.is_err() {
+                last = block;
+            }
         }
+        last
+    }
+
+    fn block(head: &str, body: &[&str]) -> Result<Answer, String> {
+        if head == "cancel" {
+            return if body.is_empty() {
+                Ok(Answer::Cancelled)
+            } else {
+                Err("unexpected lines after cancel".into())
+            };
+        }
+        let mut paths = Vec::new();
+        let mut filter = None;
+        for l in body {
+            let (k, v) = l.split_once(' ').unwrap_or((l, ""));
+            match k {
+                "path" => {
+                    let p = PathBuf::from(dec_os(v)?);
+                    if !p.is_absolute() {
+                        return Err(format!("not an absolute path: {p:?}"));
+                    }
+                    paths.push(p);
+                }
+                "filter" => filter = Some(v.parse().map_err(|_| format!("bad filter {v:?}"))?),
+                _ => return Err(format!("unexpected {l:?}")),
+            }
+        }
+        if paths.is_empty() {
+            return Err("nothing chosen".into());
+        }
+        Ok(Answer::Chosen { paths, filter })
     }
 }
 
@@ -372,11 +397,47 @@ mod tests {
             "yes\n",
             "ok\n",
             "ok\npath relative/x\n",
-            "ok\npath /a\nrm -rf\n",
-            "ok\npath /a%zz\n",
+            "ok\npath /a\nrm -rf\nend\n",
+            "ok\npath /a%zz\nend\n",
+            "ok\nend\n",
+            // Not complete: the picker died while writing.
+            "ok\npath /a\n",
+            "cancel\n",
         ] {
             assert!(Answer::decode(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn stray_lines_around_the_answer_are_ignored() {
+        let a = Answer::Chosen {
+            paths: vec!["/h/a".into()],
+            filter: Some(1),
+        };
+        let noisy = format!(
+            "libEGL warning: something\nok\n{}MESA: more noise\n",
+            a.encode()
+        );
+        assert_eq!(Answer::decode(&noisy).unwrap(), a);
+        // The last complete answer counts.
+        let two = format!("{}{}", Answer::Cancelled.encode(), a.encode());
+        assert_eq!(Answer::decode(&two).unwrap(), a);
+        let broken_last = format!("{}ok\npath /b\n", a.encode());
+        assert_eq!(Answer::decode(&broken_last).unwrap(), a);
+        assert_eq!(
+            Answer::decode("noise\ncancel\nend\n").unwrap(),
+            Answer::Cancelled
+        );
+    }
+
+    #[test]
+    fn complete_says_when_an_answer_is_in() {
+        assert!(!Answer::complete("ok\npath /a\n"));
+        assert!(Answer::complete("x\nok\npath /a\nend\n"));
+        assert!(
+            !Answer::complete("ok\nend\n"),
+            "an empty choice is no answer"
+        );
     }
 
     #[test]

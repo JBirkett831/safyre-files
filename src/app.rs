@@ -60,12 +60,17 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
         app_list,
         trash.clone(),
     );
-    run_window(state, "Files", Some(trash)).map(|_| ())
+    run_window(state, "Files", Some(trash), None).map(|_| ())
 }
 
 /// `safyre-files --pick`: one picker window. The request comes on stdin;
 /// the answer goes to stdout (closing the window cancels).
 pub fn run_picker() -> anyhow::Result<()> {
+    // The answer gets its own copy of stdout; anything else written there
+    // (a graphics driver's chatter) goes to stderr instead.
+    let answer_fd = rustix::io::fcntl_dupfd_cloexec(std::io::stdout(), 3)?;
+    rustix::stdio::dup2_stdout(std::io::stderr())?;
+    let out = std::fs::File::from(answer_fd);
     let mut text = String::new();
     std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
     let pick = Pick::decode(&text).map_err(|e| anyhow::anyhow!("bad request: {e}"))?;
@@ -87,17 +92,32 @@ pub fn run_picker() -> anyhow::Result<()> {
         Trash::new(Trash::default_root()),
         MimeDb::load(&mime_dirs()),
     );
-    let answer = run_window(state, &title, None)?.unwrap_or(Answer::Cancelled);
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    out.write_all(answer.encode().as_bytes())?;
-    out.flush()?;
+    run_window(state, &title, None, Some(out))?;
     Ok(())
+}
+
+/// Write `answer` to `out` (once) and close it, so the app gets it at once.
+fn send_answer(out: &mut Option<std::fs::File>, answer: &Answer) {
+    use std::io::Write;
+    if let Some(mut f) = out.take()
+        && let Err(e) = f
+            .write_all(answer.encode().as_bytes())
+            .and_then(|()| f.flush())
+    {
+        eprintln!("safyre-files: can't send the answer: {e}");
+    }
 }
 
 /// Run a window on `state` until it closes; the picker's answer, if any.
 /// `purge`: empty this Trash of old things meanwhile.
-fn run_window(state: State, title: &str, purge: Option<Trash>) -> anyhow::Result<Option<Answer>> {
+/// `out`: where the picker's answer goes, as soon as there is one (a
+/// window closed without one: Cancelled).
+fn run_window(
+    state: State,
+    title: &str,
+    purge: Option<Trash>,
+    out: Option<std::fs::File>,
+) -> anyhow::Result<Option<Answer>> {
     let el = EventLoop::<Wake>::with_user_event().build()?;
     let proxy = el.create_proxy();
     let worker = Worker::start(move || {
@@ -109,6 +129,7 @@ fn run_window(state: State, title: &str, purge: Option<Trash>) -> anyhow::Result
     let mut app = App {
         title: title.to_string(),
         answer: None,
+        out,
         state,
         gpu: None,
         renderer: None,
@@ -124,8 +145,9 @@ fn run_window(state: State, title: &str, purge: Option<Trash>) -> anyhow::Result
     el.run_app(&mut app)?;
     // Closing mid-copy: stop it cleanly rather than leave a partial copy.
     app.worker.finish();
-    if app.state.picker.is_some() {
-        app.save_seen();
+    if app.state.picker.is_some() && app.error.is_none() {
+        // Closed without an answer: cancelled.
+        app.finish(Answer::Cancelled);
     }
     match app.error {
         Some(e) => Err(e),
@@ -137,6 +159,8 @@ struct App {
     title: String,
     /// The picker is done.
     answer: Option<Answer>,
+    /// Where the answer goes (picker).
+    out: Option<std::fs::File>,
     state: State,
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
@@ -170,6 +194,17 @@ impl App {
         }
     }
 
+    /// The picker is done: remember what was chosen, answer right away
+    /// (closing the window can be slow), then close.
+    fn finish(&mut self, answer: Answer) {
+        if self.answer.is_some() {
+            return;
+        }
+        self.save_seen();
+        send_answer(&mut self.out, &answer);
+        self.answer = Some(answer);
+    }
+
     fn save_seen(&self) {
         if let Err(e) = self.state.seen.save() {
             eprintln!("safyre-files: can't save what was opened: {e}");
@@ -194,7 +229,7 @@ impl App {
                 }
                 self.redraw();
             }
-            Effect::Finish(answer) => self.answer = Some(answer),
+            Effect::Finish(answer) => self.finish(answer),
             Effect::Copy(text) => {
                 spawn("wl-copy", &["--".into(), text]);
                 self.redraw();
@@ -372,8 +407,8 @@ impl ApplicationHandler<Wake> for App {
         match event {
             // Closing a picker cancels it.
             WindowEvent::CloseRequested => {
-                if self.state.picker.is_some() && self.answer.is_none() {
-                    self.answer = Some(Answer::Cancelled);
+                if self.state.picker.is_some() {
+                    self.finish(Answer::Cancelled);
                 }
                 el.exit();
             }
@@ -443,5 +478,29 @@ fn spawn(program: &str, args: &[String]) {
             std::thread::spawn(move || child.wait());
         }
         Err(e) => eprintln!("safyre-files: can't start {program}: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_answer_is_sent_once_and_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("answer");
+        let mut out = Some(std::fs::File::create(&f).unwrap());
+        let a = Answer::Chosen {
+            paths: vec!["/h/a".into()],
+            filter: None,
+        };
+        send_answer(&mut out, &a);
+        assert!(out.is_none(), "closed: the reader sees the end");
+        send_answer(&mut out, &Answer::Cancelled);
+        assert_eq!(
+            Answer::decode(&std::fs::read_to_string(&f).unwrap()).unwrap(),
+            a
+        );
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), a.encode());
     }
 }
