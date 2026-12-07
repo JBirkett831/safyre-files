@@ -140,4 +140,51 @@ src/app.rs           # worker wiring (EventLoopProxy), keys (F2, Esc, typing), d
 
 ## Progress notes
 
-(filled in as tasks complete)
+Tasks 1–7 done 2026-12-07 (owner asked for no questions and no testing by them; coordinator reviews and pushes). Committed locally on main, not pushed.
+
+What the owner should try on the Mac (F2 check): click a file bead and a folder's name to pick them up (dark rings; the cluster at the bottom counts them); go into another folder through a drop and back out by a ring — the cluster comes along; click an empty spot → One by one / As one drop… / Copy here; with things carried, click the small ⊕ on a drop's lower rim to put them inside; place a file where one with the same name exists → Replace / Keep both / Skip (+ "The same for all"); F2 on one picked thing here → type → Enter; Trash from the cluster, then Home › Trash → pick → Put back; empty spot with nothing carried → New drop…; Copy path then paste somewhere; Esc lets go of everything.
+
+Ledger (rulings, review, deferred minors):
+
+```
+# SDD ledger — plan: /home/safyre/safyre-files/docs/superpowers/plans/2026-12-07-safyre-files-f2-move.md
+Pre-flight: spec §5, §9 (rename, Trash, new drop, copy path), §11 F2 read; F1 code read (state/scene/app/render). /tmp is tmpfs and /home btrfs, so cross-device moves can be tested for real.
+Ruling: work on main in ~/safyre-files, small commits, no push — coordinator's instruction.
+Task 1: complete (commit 0bd8da4, red: 10 ops tests failed on unimplemented stubs; green: cargo test → 100 passed, 2 ignored). real_cross_device_move ran for real (tmpfs → btrfs).
+Task 1: Ruling (Claude's call): RENAME_NOREPLACE via rustix renameat_with; check-then-rename only where the filesystem says EINVAL/ENOSYS — plain rename(2) silently replaces files and empty folders.
+Task 1: Ruling (Claude's call): cross-device copies go to a hidden ".NAME.safyre-partialN" next to the target, renamed into place without replacing, syncfs on the target before the original is removed.
+Task 2: complete (commit 100c7c5, red: did not compile (format_date/parse_date missing); green: 108 passed). One test fixed (stray item's mtime sorts before 2023 fixtures — test expectation wrong, not code).
+Task 2: Ruling (Claude's call): DeletionDate written in UTC (spec says local time; no tz database without a new dependency) — at most hours off on a 30-day clock; other file managers show the time shifted.
+Task 2: Ruling (Claude's call): things on another filesystem are copied into the home Trash (spec allows it) — no $topdir/.Trash-$uid.
+Task 3: complete (commit 495697b, red: 13 job/worker tests failed; green: 121 passed). One clippy fix (from_ref) before the gate passed.
+Task 3: Ruling (Claude's call): Replace sends the old item to the Trash, never deletes for good (anti-goal: no deleting without a 30-day Trash).
+Task 3: Ruling (Claude's call): clash questions are answered before the job starts (pre-flight on the UI thread); a clash that appears afterwards stops the job with "X appeared there meanwhile".
+Task 3: Ruling (Claude's call): replacing a folder that holds the thing being placed is refused (it would throw away the source).
+Task 4: complete (commit e468d07, green: 147 passed). TDD deviation: state tests were written after the state code (the code was needed to shape the tests' API); they were run and one test bug fixed (looked up "Recent" while inside Applications).
+Task 4: Ruling (Claude's call): app beads can be picked, but placing/trashing/renaming them says "Apps stay in Applications"; in a mixed selection the files go and the apps stay carried.
+Task 4: Ruling (Claude's call): Home's special drops (Recent, Downloads, Applications, Trash) can't be picked ("X stays where it is"); Downloads and Trash take things put in.
+Task 4: Ruling (Claude's call): placing into the Trash (place or put-in) = throwing away; inside a trashed folder nothing can be placed or renamed; moving something out of the Trash by normal placing is allowed (its info is dropped).
+Task 4: Ruling (Claude's call): placing ends the carry (Copy here too); what couldn't be moved stays carried; carried things inside a carried folder travel with it.
+Task 4: Ruling (Claude's call): rename keeps the item carried under its new name; clicking outside a field cancels it (never commits by accident).
+Task 4: Ruling (Claude's call): Esc order — close field/bubble → cancel the clash question (nothing moved) → let go of everything → up.
+Task 4: Ruling (Claude's call): clicking an empty spot with nothing carried offers "New drop…" (spec gives new drop no place).
+Task 5: complete (commit 472bbef, red: 32 compile errors on missing targets/items; green: 156 passed). Test adjusted: at 420×380 the folder scrolls and contents are clipped by the shader (as the F1 test already allows) — overlays are still checked.
+Task 5: Ruling (Claude's call): the cluster is a white pill at the bottom of the oval over the contents (no reflow when the first thing is picked); menu row Rename (one picked, here) · Put back (in Trash) · Trash · Copy path · Let go.
+Task 6: complete (commit 71f53c7, gate 157 passed). Offscreen shots in meniscus (temporary env debug hook, removed before commit; temp HOME, nothing real touched): carrying (rings, put-in spots only on accepting drops, cluster + menu), bubble near the edge, clash question with "The same for all 2", rename field over the bead, message + "Moving 42%", inside Trash with Put back, new-drop field with hint.
+Task 6: fixed from the shots — Choose accepted a choice the bubble didn't offer; field had no hint — choose_only_what_the_bubble_offers, modal_hides_other_targets RED→GREEN.
+Final review (self, fresh read of the whole diff): 1 critical, 3 important, minors below.
+Final: fixed CRITICAL put-in on Home's Trash drop built a Move job with an empty folder → would move into the process's working directory — put_in_on_trash_drop_throws_away RED→GREEN; defence in depth: relative targets refused in ops::check (relative_target_refused RED→GREEN). Commit fac736b.
+Final: fixed purge would remove files/.. (the whole Trash) for an info file named "...trashinfo" — purge_ignores_dot_names RED→GREEN.
+Final: fixed Rename offered in the menu inside a trashed folder (refused on click) — menu now asks renamable().
+Final: fixed things inside a carried folder dropped from the carry when that folder couldn't move — things_inside_a_left_folder_stay_carried RED→GREEN. Commit e57e57c.
+Final: Ruling: removed my Delete-key shortcut to Trash — not in the spec, and it would throw away carried things that are off screen.
+Final: suite 162 passed, 2 ignored; gate clean.
+Final: minor (deferred): the cluster's beads have no names — what is carried shows only as dark rings where you can see them
+Final: minor (deferred): app killed mid-copy leaves a hidden .NAME.safyre-partialN in the target (original intact)
+Final: minor (deferred): a worker panic would leave "Moving…" up and every later placement refused (no panic path known)
+Final: minor (deferred): placing into the folder things are already in says nothing; they are just let go
+Final: minor (deferred): Replace that trashes a folder holding another carried item makes that item fail "not found" — it is in the Trash, recoverable
+Final: minor (deferred): Copy path is lossy for non-UTF-8 paths; messages stay until the next click
+Final: minor (deferred): Trash purge runs first on the worker at start; a huge purge delays the first job; no "Empty Trash now"
+Final: untested — real clicks/keys/typing (offscreen can't click), wl-copy, the worker waking the real event loop (tested with a callback), progress on a real big cross-device copy in the UI, the check-then-rename fallback (needs a filesystem without RENAME_NOREPLACE).
+```
