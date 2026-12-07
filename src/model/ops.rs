@@ -275,7 +275,7 @@ impl Item {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Job {
     pub mode: Mode,
     pub items: Vec<Item>,
@@ -285,6 +285,8 @@ pub struct Job {
     pub trash: Trash,
     /// Copy-then-delete even within one filesystem (tests).
     pub force_copy: bool,
+    /// Make each item's folder if it is missing (putting things back).
+    pub make_parents: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -359,6 +361,11 @@ pub fn check(job: &Job) -> Result<(), String> {
                 }
             }
             Mode::Trash => {
+                let root = fs::canonicalize(job.trash.root())
+                    .unwrap_or_else(|_| job.trash.root().to_path_buf());
+                if real_place(&item.src).starts_with(&root) {
+                    return Err(format!("{name} is in the Trash already"));
+                }
                 if inside(job.trash.root(), &item.src) {
                     return Err(format!("Can't throw {name} away: the Trash is in it"));
                 }
@@ -431,6 +438,9 @@ fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<
     let now = std::time::SystemTime::now();
     if job.mode == Mode::Trash {
         return job.trash.put(&item.src, now, bytes).map(Some);
+    }
+    if job.make_parents {
+        fs::create_dir_all(&item.dir)?;
     }
     let mut target = item.target();
     if exists(&target) {
@@ -715,6 +725,7 @@ pub(crate) mod tests {
                 make_dir: None,
                 trash: self.trash.clone(),
                 force_copy: false,
+                make_parents: false,
             }
         }
     }
@@ -954,5 +965,35 @@ pub(crate) mod tests {
         assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
         assert!(seen.iter().any(|f| *f > 0.0 && *f < 0.5), "{seen:?}");
         assert_eq!(seen.last(), Some(&1.0));
+    }
+
+    #[test]
+    fn put_back_remakes_its_folder() {
+        let w = Place::new();
+        let a = w.file("from/gone/a", "a");
+        let at = w
+            .trash
+            .put(&a, std::time::SystemTime::now(), &mut none)
+            .unwrap();
+        fs::remove_dir(w.p("from/gone")).unwrap();
+        let mut job = w.job(Mode::Move, vec![Item::new(at, w.p("from/gone"))]);
+        assert!(go(&job).error.is_some(), "no folder, no parents: error");
+        job.make_parents = true;
+        assert_eq!(go(&job).error, None);
+        assert_eq!(read(&a), "a");
+    }
+
+    #[test]
+    fn trash_mode_refuses_what_is_already_there() {
+        let w = Place::new();
+        let a = w.file("from/a", "a");
+        let at = w
+            .trash
+            .put(&a, std::time::SystemTime::now(), &mut none)
+            .unwrap();
+        let out = go(&w.job(Mode::Trash, vec![Item::new(at.clone(), PathBuf::new())]));
+        assert!(out.error.is_some());
+        assert!(at.exists());
+        assert!(w.trash.info_dir().join("a.trashinfo").exists());
     }
 }

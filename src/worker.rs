@@ -104,6 +104,7 @@ mod tests {
             make_dir: None,
             trash: Trash::new(d.path().join("Trash")),
             force_copy: false,
+            make_parents: false,
         });
         let mut done = None;
         while done.is_none() {

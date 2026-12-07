@@ -378,7 +378,13 @@ mod tests {
     use std::fs;
 
     fn state(home: &std::path::Path) -> State {
-        State::new(None, home.to_path_buf(), Seen::default(), vec![])
+        State::new(
+            None,
+            home.to_path_buf(),
+            Seen::default(),
+            vec![],
+            crate::model::trash::Trash::new(home.join(".local/share/Trash")),
+        )
     }
 
     fn home() -> tempfile::TempDir {
@@ -402,7 +408,7 @@ mod tests {
         let d = home();
         let mut s = state(d.path());
         let scene = build(&mut s, W, H, settled());
-        // Folders: Recent, Applications, Documents (no Downloads here).
+        // Folders: Recent, Applications, Trash, Documents (no Downloads here).
         let drops: Vec<(f32, f32)> = scene
             .items
             .iter()
@@ -411,7 +417,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(drops.len(), 3);
+        assert_eq!(drops.len(), 4);
         assert_eq!(hit(&scene, drops[2].0, drops[2].1), Target::Folder(2));
         assert_eq!(hit(&scene, 4.0, 4.0), Target::Empty);
     }
@@ -533,7 +539,7 @@ mod tests {
         let d = home();
         let mut s = state(d.path());
         let now = SystemTime::now();
-        s.on_action(crate::state::Action::Enter(2), now);
+        s.on_action(crate::state::Action::Enter(3), now);
         assert!(build(&mut s, W, H, now).animating);
         assert!(!build(&mut s, W, H, now + std::time::Duration::from_secs(1)).animating);
     }
@@ -581,7 +587,7 @@ mod tests {
         let d = home();
         let mut s = state(d.path());
         let now = SystemTime::now();
-        s.on_action(crate::state::Action::Enter(2), now);
+        s.on_action(crate::state::Action::Enter(3), now);
         let scene = build(&mut s, W, H, now + crate::state::ZOOM_TIME / 3);
         let names: Vec<(f32, f32)> = scene
             .items

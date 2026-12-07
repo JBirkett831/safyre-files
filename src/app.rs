@@ -17,11 +17,16 @@ use winit::{
 };
 
 use crate::{
-    model::{apps, seen::Seen},
+    model::{apps, seen::Seen, trash::Trash},
     render::{Renderer, gpu::Gpu},
     scene::{self, Scene, Target},
     state::{Action, Effect, State},
+    worker::Worker,
 };
+
+/// The worker has something to report.
+#[derive(Debug, Clone, Copy)]
+struct Wake;
 
 /// Two clicks on the same bead within this time open it.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -41,8 +46,20 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
     if let Err(e) = known.save() {
         eprintln!("safyre-files: can't save the app list: {e}");
     }
-    let state = State::new(start, home, Seen::load(&Seen::default_path()), app_list);
-    let el = EventLoop::new()?;
+    let trash = Trash::new(Trash::default_root());
+    let state = State::new(
+        start,
+        home,
+        Seen::load(&Seen::default_path()),
+        app_list,
+        trash.clone(),
+    );
+    let el = EventLoop::<Wake>::with_user_event().build()?;
+    let proxy = el.create_proxy();
+    let worker = Worker::start(move || {
+        let _ = proxy.send_event(Wake);
+    });
+    worker.purge(trash);
     let mut app = App {
         state,
         gpu: None,
@@ -54,6 +71,7 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
         started: Instant::now(),
         last_refresh: Instant::now(),
         error: None,
+        worker,
     };
     el.run_app(&mut app)?;
     match app.error {
@@ -73,6 +91,7 @@ struct App {
     started: Instant,
     last_refresh: Instant,
     error: Option<anyhow::Error>,
+    worker: Worker,
 }
 
 impl App {
@@ -87,18 +106,36 @@ impl App {
     }
 
     fn act(&mut self, a: Action) {
-        match self.state.on_action(a, SystemTime::now()) {
+        let save = matches!(a, Action::Enter(_) | Action::Open(_));
+        let effect = self.state.on_action(a, SystemTime::now());
+        self.apply(effect);
+        if save {
+            self.save_seen();
+        }
+    }
+
+    fn save_seen(&self) {
+        if let Err(e) = self.state.seen.save() {
+            eprintln!("safyre-files: can't save what was opened: {e}");
+        }
+    }
+
+    fn apply(&mut self, effect: Effect) {
+        match effect {
             Effect::None => {}
             Effect::Redraw => self.redraw(),
             Effect::Spawn(program, args) => {
                 spawn(&program, &args);
                 self.redraw();
             }
-        }
-        if matches!(a, Action::Enter(_) | Action::Open(_))
-            && let Err(e) = self.state.seen.save()
-        {
-            eprintln!("safyre-files: can't save what was opened: {e}");
+            Effect::Run(job) => {
+                self.worker.send(job);
+                self.redraw();
+            }
+            Effect::Copy(text) => {
+                spawn("wl-copy", &["--".into(), text]);
+                self.redraw();
+            }
         }
     }
 
@@ -144,7 +181,19 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<Wake> for App {
+    fn user_event(&mut self, _el: &ActiveEventLoop, _: Wake) {
+        let mut finished = false;
+        while let Some(report) = self.worker.try_recv() {
+            finished |= matches!(report, crate::worker::Report::Done(_));
+            let effect = self.state.on_report(report, SystemTime::now());
+            self.apply(effect);
+        }
+        if finished {
+            self.save_seen();
+        }
+    }
+
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gpu.is_some() {
             return;

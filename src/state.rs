@@ -1,17 +1,23 @@
 //! What the app is showing and what clicks do. No drawing here.
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
-use crate::model::{
-    apps::{App, TERMINAL, exec_command},
-    glow::{folder_glow, glow},
-    place::{Location, Place},
-    recent,
-    seen::Seen,
-    tree::{Kind, list_dir, peek_names},
+use crate::{
+    model::{
+        apps::{App, TERMINAL, exec_command},
+        glow::{folder_glow, glow},
+        ops::{self, Clash, Item, Job, Mode},
+        place::{Location, Place},
+        recent,
+        seen::Seen,
+        trash::Trash,
+        tree::{Kind, list_dir, peek_names},
+    },
+    worker::Report,
 };
 
 /// How long zooming in or out takes.
@@ -41,6 +47,9 @@ pub struct Shown {
     pub place: Option<Place>,
     /// Apps: index into the app list.
     pub app: Option<usize>,
+    /// Home's special drops (Recent, Downloads, Applications, Trash): they
+    /// stay where they are, so can't be picked up.
+    pub fixed: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,7 +59,16 @@ pub struct Contents {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// What a bubble offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    OneByOne,
+    AsOneDrop,
+    CopyHere,
+    NewDrop,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     Enter(usize),
     Ring(usize),
@@ -58,6 +76,31 @@ pub enum Action {
     Open(usize),
     Scroll(f32),
     ToggleHidden,
+    /// Pick up or put down (toggle) a folder by its name, or a file.
+    PickFolder(usize),
+    PickFile(usize),
+    /// Put down one carried thing (its place in the selection).
+    Unpick(usize),
+    /// Let go of everything.
+    LetGo,
+    /// A click on an empty spot: opens the bubble there.
+    EmptySpot(f32, f32),
+    Choose(Choice),
+    /// Put everything carried inside this folder drop.
+    PutIn(usize),
+    Answer(Clash),
+    ForAll,
+    Rename,
+    TrashIt,
+    PutBack,
+    CopyPath,
+    Type(String),
+    Erase,
+    Confirm,
+    /// A click outside an open bubble or field.
+    Dismiss,
+    /// The Escape key.
+    Escape,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +108,84 @@ pub enum Effect {
     None,
     Redraw,
     Spawn(String, Vec<String>),
+    /// Hand this to the worker.
+    Run(Job),
+    /// Put this text on the clipboard.
+    Copy(String),
+}
+
+/// Something carried.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Picked {
+    /// The file or folder (an app: its .desktop file).
+    pub path: PathBuf,
+    pub name: String,
+    pub folder: bool,
+    pub app: bool,
+}
+
+/// The small bubble opened by clicking an empty spot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bubble {
+    pub x: f32,
+    pub y: f32,
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Naming {
+    Rename(PathBuf),
+    NewDrop(PathBuf),
+    /// Carried things into a new folder in this one.
+    AsOneDrop(PathBuf),
+}
+
+/// A name being typed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Typing {
+    pub what: Naming,
+    pub text: String,
+    /// Where the field is (the bubble's spot); None: over the item.
+    pub at: Option<(f32, f32)>,
+}
+
+/// "It's already there": asked before a job starts.
+#[derive(Debug, Clone)]
+pub struct Asking {
+    job: Job,
+    picked: Vec<Picked>,
+    /// Items (indices into the job) whose target is taken.
+    clashes: Vec<usize>,
+    at: usize,
+    pub for_all: bool,
+}
+
+impl Asking {
+    /// The name already there.
+    pub fn name(&self) -> String {
+        let item = &self.job.items[self.clashes[self.at]];
+        item.name.to_string_lossy().into_owned()
+    }
+
+    /// Questions left, this one included.
+    pub fn left(&self) -> usize {
+        self.clashes.len() - self.at
+    }
+}
+
+/// A job running on the worker.
+#[derive(Debug, Clone)]
+pub struct Busy {
+    pub progress: f32,
+    pub verb: &'static str,
+    pub picked: Vec<Picked>,
+}
+
+/// Where carried things can go.
+#[derive(Debug, Clone, PartialEq)]
+enum Dest {
+    Folder(PathBuf),
+    Trash,
 }
 
 fn file_name(p: &Path) -> String {
@@ -75,6 +196,9 @@ fn file_name(p: &Path) -> String {
 
 /// Names shown in a folder drop.
 const PEEK: usize = 4;
+
+const APPS_STAY: &str = "Apps stay in Applications";
+const TRASH_FIXED: &str = "Things in the Trash can't be changed";
 
 struct Cached {
     place: Place,
@@ -93,6 +217,15 @@ pub struct State {
     pub seen: Seen,
     pub home: PathBuf,
     pub apps: Vec<App>,
+    pub trash: Trash,
+    /// What is carried, in the order it was picked.
+    pub selection: Vec<Picked>,
+    pub bubble: Option<Bubble>,
+    pub typing: Option<Typing>,
+    pub ask: Option<Asking>,
+    /// A short note shown until the next click.
+    pub message: Option<String>,
+    pub busy: Option<Busy>,
     cache: Option<Cached>,
     /// The disk may have changed: check before using the cache.
     stale: bool,
@@ -103,7 +236,13 @@ pub struct State {
 impl State {
     /// Start at Home, or in `start` (shown with rings back to Home when it
     /// is inside Home).
-    pub fn new(start: Option<PathBuf>, home: PathBuf, seen: Seen, apps: Vec<App>) -> State {
+    pub fn new(
+        start: Option<PathBuf>,
+        home: PathBuf,
+        seen: Seen,
+        apps: Vec<App>,
+        trash: Trash,
+    ) -> State {
         let mut location = Location::home();
         if let Some(start) = start.filter(|s| s != &home) {
             match start.strip_prefix(&home) {
@@ -125,6 +264,13 @@ impl State {
             seen,
             home,
             apps,
+            trash,
+            selection: Vec::new(),
+            bubble: None,
+            typing: None,
+            ask: None,
+            message: None,
+            busy: None,
             cache: None,
             stale: false,
             lists: 0,
@@ -141,6 +287,7 @@ impl State {
         let dir = match place {
             Place::Home => &self.home,
             Place::Folder(p) => p,
+            Place::Trash => &self.trash.files(),
             Place::Recent | Place::Applications => return None,
         };
         std::fs::metadata(dir).and_then(|m| m.modified()).ok()
@@ -179,9 +326,12 @@ impl State {
                 c.folders.retain(|f| f.path.as_deref() != Some(&*downloads));
                 let mut special = vec![self.recent_drop(now)];
                 if downloads.is_dir() {
-                    special.push(self.folder_shown("Downloads".into(), downloads, now));
+                    let mut d = self.folder_shown("Downloads".into(), downloads, now);
+                    d.fixed = true;
+                    special.push(d);
                 }
                 special.push(self.apps_drop(now));
+                special.push(self.trash_drop());
                 special.append(&mut c.folders);
                 c.folders = special;
                 c
@@ -198,6 +348,7 @@ impl State {
                             .then(|| Place::Folder(item.path.clone())),
                         path: Some(item.path),
                         app: None,
+                        fixed: false,
                     };
                     match item.kind {
                         Kind::Folder => c.folders.push(shown),
@@ -218,10 +369,51 @@ impl State {
                         peek: vec![],
                         place: None,
                         app: Some(i),
+                        fixed: false,
                     })
                     .collect(),
                 ..Contents::default()
             },
+            Place::Trash => {
+                let mut c = Contents::default();
+                for t in self.trash.list() {
+                    let folder = std::fs::symlink_metadata(&t.path).is_ok_and(|m| m.is_dir());
+                    let from = t
+                        .from
+                        .parent()
+                        .map(|p| format!("from {}", self.trail(p)))
+                        .unwrap_or_default();
+                    let shown = Shown {
+                        name: t.name,
+                        glow: 0.0,
+                        peek: vec![from],
+                        place: folder.then(|| Place::Folder(t.path.clone())),
+                        path: Some(t.path),
+                        app: None,
+                        fixed: false,
+                    };
+                    if folder {
+                        c.folders.push(shown);
+                    } else {
+                        c.files.push(shown);
+                    }
+                }
+                c
+            }
+        }
+    }
+
+    /// "Home › Documents" for a folder under Home, else its full path.
+    fn trail(&self, p: &Path) -> String {
+        match p.strip_prefix(&self.home) {
+            Ok(rel) => std::iter::once("Home".to_string())
+                .chain(
+                    rel.components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+                )
+                .collect::<Vec<_>>()
+                .join(" › "),
+            Err(_) => p.to_string_lossy().into_owned(),
         }
     }
 
@@ -243,6 +435,7 @@ impl State {
                     peek: vec![],
                     place: None,
                     app: None,
+                    fixed: false,
                 }),
             }
         }
@@ -261,6 +454,7 @@ impl State {
             place: Some(Place::Folder(path.clone())),
             path: Some(path),
             app: None,
+            fixed: false,
         }
     }
 
@@ -281,6 +475,7 @@ impl State {
                 .collect(),
             place: Some(Place::Recent),
             app: None,
+            fixed: true,
         }
     }
 
@@ -302,10 +497,112 @@ impl State {
                 .collect(),
             place: Some(Place::Applications),
             app: None,
+            fixed: true,
         }
     }
 
+    fn trash_drop(&self) -> Shown {
+        Shown {
+            name: "Trash".into(),
+            path: None,
+            glow: 0.0,
+            peek: self
+                .trash
+                .list()
+                .into_iter()
+                .take(PEEK)
+                .map(|t| t.name)
+                .collect(),
+            place: Some(Place::Trash),
+            app: None,
+            fixed: true,
+        }
+    }
+
+    /// Whether `p` is the Trash or somewhere in it.
+    fn in_trash(&self, p: &Path) -> bool {
+        p.starts_with(self.trash.root())
+    }
+
+    /// The real folder you're in, if you're in one.
+    pub fn here(&self) -> Option<PathBuf> {
+        match self.location.current() {
+            Place::Home => Some(self.home.clone()),
+            Place::Folder(p) => Some(p.clone()),
+            _ => None,
+        }
+    }
+
+    /// Where carried things placed into `place` go, or why they can't.
+    fn dest(&self, place: &Place) -> Result<Dest, &'static str> {
+        match place {
+            Place::Home => Ok(Dest::Folder(self.home.clone())),
+            Place::Folder(p) if self.in_trash(p) => Err(TRASH_FIXED),
+            Place::Folder(p) => Ok(Dest::Folder(p.clone())),
+            Place::Trash => Ok(Dest::Trash),
+            Place::Recent => Err("Recent isn't a real folder"),
+            Place::Applications => Err("Only apps live in Applications"),
+        }
+    }
+
+    /// Whether a folder drop takes things put in it (its "put in" spot).
+    pub fn accepts(&self, f: &Shown) -> bool {
+        f.place.as_ref().is_some_and(|p| self.dest(p).is_ok())
+            && !f
+                .path
+                .as_ref()
+                .is_some_and(|p| self.selection.iter().any(|s| &s.path == p))
+    }
+
+    /// Whether this path is carried.
+    pub fn picked(&self, p: &Path) -> bool {
+        self.selection.iter().any(|s| s.path == p)
+    }
+
+    pub fn is_picked(&self, s: &Shown) -> bool {
+        self.pick_of(s).is_some_and(|p| self.picked(&p.path))
+    }
+
+    /// What picking `s` up would carry.
+    fn pick_of(&self, s: &Shown) -> Option<Picked> {
+        if let Some(app) = s.app.and_then(|i| self.apps.get(i)) {
+            return Some(Picked {
+                path: app.file.clone(),
+                name: app.name.clone(),
+                folder: false,
+                app: true,
+            });
+        }
+        let path = s.path.clone()?;
+        Some(Picked {
+            folder: s.place.is_some(),
+            name: s.name.clone(),
+            path,
+            app: false,
+        })
+    }
+
+    fn toggle(&mut self, s: Option<Shown>) -> Effect {
+        let Some(s) = s else { return Effect::None };
+        if s.fixed {
+            self.message = Some(format!("{} stays where it is", s.name));
+            return Effect::Redraw;
+        }
+        let Some(p) = self.pick_of(&s) else {
+            return Effect::None;
+        };
+        if let Some(i) = self.selection.iter().position(|x| x.path == p.path) {
+            self.selection.remove(i);
+        } else {
+            self.selection.push(p);
+        }
+        Effect::Redraw
+    }
+
     pub fn on_action(&mut self, a: Action, now: SystemTime) -> Effect {
+        if !matches!(a, Action::Scroll(_)) {
+            self.message = None;
+        }
         match a {
             // Still zooming: a double-click's second click must not fall
             // into whatever is under the pointer now.
@@ -374,12 +671,426 @@ impl State {
                 self.cache = None;
                 Effect::Redraw
             }
+            Action::PickFolder(i) => {
+                let s = self.contents(now).folders.get(i).cloned();
+                self.toggle(s)
+            }
+            Action::PickFile(i) => {
+                let s = self.contents(now).files.get(i).cloned();
+                self.toggle(s)
+            }
+            Action::Unpick(i) => {
+                if i < self.selection.len() {
+                    self.selection.remove(i);
+                }
+                Effect::Redraw
+            }
+            Action::LetGo => {
+                self.selection.clear();
+                self.bubble = None;
+                Effect::Redraw
+            }
+            Action::EmptySpot(x, y) => self.empty_spot(x, y),
+            Action::Choose(c) => self.choose(c),
+            Action::PutIn(i) => {
+                let Some(f) = self.contents(now).folders.get(i).cloned() else {
+                    return Effect::None;
+                };
+                match f.place.as_ref().map(|p| self.dest(p)) {
+                    Some(Ok(dest)) => self.place(dest, Mode::Move, None),
+                    Some(Err(why)) => self.say(why),
+                    None => Effect::None,
+                }
+            }
+            Action::Answer(c) => self.answer(c),
+            Action::ForAll => {
+                if let Some(ask) = &mut self.ask {
+                    ask.for_all = !ask.for_all;
+                }
+                Effect::Redraw
+            }
+            Action::Rename => self.start_rename(),
+            Action::TrashIt => self.place(Dest::Trash, Mode::Trash, None),
+            Action::PutBack => self.put_back(),
+            Action::CopyPath => {
+                let paths: Vec<String> = self
+                    .selection
+                    .iter()
+                    .filter(|p| !p.app)
+                    .map(|p| p.path.to_string_lossy().into_owned())
+                    .collect();
+                if paths.is_empty() {
+                    return self.say("Pick something first");
+                }
+                self.message = Some(if paths.len() == 1 {
+                    "Path copied".into()
+                } else {
+                    format!("{} paths copied", paths.len())
+                });
+                Effect::Copy(paths.join("\n"))
+            }
+            Action::Type(text) => {
+                if let Some(t) = &mut self.typing {
+                    t.text.extend(text.chars().filter(|c| !c.is_control()));
+                }
+                Effect::Redraw
+            }
+            Action::Erase => {
+                if let Some(t) = &mut self.typing {
+                    t.text.pop();
+                }
+                Effect::Redraw
+            }
+            Action::Confirm => self.confirm(now),
+            Action::Dismiss => {
+                self.bubble = None;
+                self.typing = None;
+                Effect::Redraw
+            }
+            Action::Escape => {
+                if self.typing.take().is_some() || self.bubble.take().is_some() {
+                    Effect::Redraw
+                } else if self.ask.take().is_some() {
+                    self.say("Nothing was moved")
+                } else if !self.selection.is_empty() {
+                    self.selection.clear();
+                    Effect::Redraw
+                } else {
+                    self.on_action(Action::Up, now)
+                }
+            }
         }
+    }
+
+    fn say(&mut self, what: &str) -> Effect {
+        self.message = Some(what.to_string());
+        Effect::Redraw
+    }
+
+    fn empty_spot(&mut self, x: f32, y: f32) -> Effect {
+        self.bubble = None;
+        let dest = self.dest(self.location.current());
+        let choices = if self.selection.is_empty() {
+            match dest {
+                Ok(Dest::Folder(_)) => vec![Choice::NewDrop],
+                _ => return Effect::Redraw,
+            }
+        } else {
+            match dest {
+                Ok(Dest::Folder(_)) => vec![Choice::OneByOne, Choice::AsOneDrop, Choice::CopyHere],
+                Ok(Dest::Trash) => vec![Choice::OneByOne],
+                Err(why) => return self.say(why),
+            }
+        };
+        self.bubble = Some(Bubble { x, y, choices });
+        Effect::Redraw
+    }
+
+    fn choose(&mut self, c: Choice) -> Effect {
+        let Some(b) = self.bubble.take() else {
+            return Effect::None;
+        };
+        let dest = match self.dest(self.location.current()) {
+            Ok(d) => d,
+            Err(why) => return self.say(why),
+        };
+        match (c, dest) {
+            (Choice::OneByOne, Dest::Trash) => self.place(Dest::Trash, Mode::Trash, None),
+            (Choice::OneByOne, d) => self.place(d, Mode::Move, None),
+            (Choice::CopyHere, d @ Dest::Folder(_)) => self.place(d, Mode::Copy, None),
+            (Choice::AsOneDrop, Dest::Folder(dir)) => {
+                self.typing = Some(Typing {
+                    what: Naming::AsOneDrop(dir),
+                    text: String::new(),
+                    at: Some((b.x, b.y)),
+                });
+                Effect::Redraw
+            }
+            (Choice::NewDrop, Dest::Folder(dir)) => {
+                self.typing = Some(Typing {
+                    what: Naming::NewDrop(dir),
+                    text: String::new(),
+                    at: Some((b.x, b.y)),
+                });
+                Effect::Redraw
+            }
+            _ => Effect::Redraw,
+        }
+    }
+
+    /// Place everything carried (but apps) into `dest`; `wrap` names a new
+    /// folder there to hold it all.
+    fn place(&mut self, dest: Dest, mode: Mode, wrap: Option<OsString>) -> Effect {
+        if self.busy.is_some() {
+            return self.say("One thing at a time: wait for this one to finish");
+        }
+        if self.selection.is_empty() {
+            return self.say("Pick something first");
+        }
+        let (apps, things): (Vec<Picked>, Vec<Picked>) =
+            self.selection.iter().cloned().partition(|p| p.app);
+        if things.is_empty() {
+            return self.say(APPS_STAY);
+        }
+        if mode == Mode::Trash && things.iter().any(|p| self.in_trash(&p.path)) {
+            return self.say("That's in the Trash already");
+        }
+        let dir = match &dest {
+            Dest::Folder(d) => match &wrap {
+                Some(name) => d.join(name),
+                None => d.clone(),
+            },
+            Dest::Trash => PathBuf::new(),
+        };
+        // Things inside another carried folder travel with it.
+        let items: Vec<Item> = things
+            .iter()
+            .filter(|p| {
+                !things
+                    .iter()
+                    .any(|q| q.path != p.path && p.path.starts_with(&q.path))
+            })
+            .map(|p| Item::new(p.path.clone(), dir.clone()))
+            .collect();
+        let job = Job {
+            mode,
+            items,
+            make_dir: wrap.map(|_| dir.clone()),
+            trash: self.trash.clone(),
+            force_copy: false,
+            make_parents: false,
+        };
+        if let Err(why) = ops::check(&job) {
+            return self.say(&why);
+        }
+        if !apps.is_empty() {
+            self.message = Some(APPS_STAY.into());
+        }
+        self.ask_or_run(job, things)
+    }
+
+    fn ask_or_run(&mut self, job: Job, picked: Vec<Picked>) -> Effect {
+        let clashes = ops::plan_clashes(job.mode, &job.items);
+        if clashes.is_empty() {
+            return self.launch(job, picked);
+        }
+        self.ask = Some(Asking {
+            job,
+            picked,
+            clashes,
+            at: 0,
+            for_all: false,
+        });
+        Effect::Redraw
+    }
+
+    fn answer(&mut self, c: Clash) -> Effect {
+        let Some(mut ask) = self.ask.take() else {
+            return Effect::None;
+        };
+        let upto = if ask.for_all {
+            ask.clashes.len()
+        } else {
+            ask.at + 1
+        };
+        for &i in &ask.clashes[ask.at..upto] {
+            ask.job.items[i].clash = Some(c);
+        }
+        ask.at = upto;
+        if ask.at < ask.clashes.len() {
+            self.ask = Some(ask);
+            return Effect::Redraw;
+        }
+        self.launch(ask.job, ask.picked)
+    }
+
+    fn launch(&mut self, job: Job, picked: Vec<Picked>) -> Effect {
+        self.selection
+            .retain(|s| !picked.iter().any(|p| p.path == s.path));
+        self.bubble = None;
+        self.busy = Some(Busy {
+            progress: 0.0,
+            verb: match job.mode {
+                Mode::Move => "Moving",
+                Mode::Copy => "Copying",
+                Mode::Trash => "Throwing away",
+            },
+            picked,
+        });
+        Effect::Run(job)
+    }
+
+    /// The worker reports back.
+    pub fn on_report(&mut self, r: Report, now: SystemTime) -> Effect {
+        match r {
+            Report::Progress(f) => {
+                if let Some(b) = &mut self.busy {
+                    b.progress = f;
+                }
+            }
+            Report::Done(out) => {
+                let busy = self.busy.take();
+                // Moving something ends its glow.
+                for (_, to) in &out.done {
+                    self.seen.mark(to, now);
+                }
+                // What wasn't moved stays where it was, still carried.
+                if let Some(b) = busy {
+                    for p in b.picked {
+                        if out.left.contains(&p.path) && !self.picked(&p.path) {
+                            self.selection.push(p);
+                        }
+                    }
+                }
+                if let Some(e) = out.error {
+                    self.message = Some(e);
+                }
+                self.cache = None;
+            }
+        }
+        Effect::Redraw
+    }
+
+    /// The one thing carried, when it is right here and can be renamed.
+    fn renamable(&self) -> Result<Picked, &'static str> {
+        let [p] = self.selection.as_slice() else {
+            return Err("Pick one thing in this folder to rename");
+        };
+        if p.app {
+            return Err(APPS_STAY);
+        }
+        if self.in_trash(&p.path) {
+            return Err(TRASH_FIXED);
+        }
+        let here = self.here();
+        if p.path.parent().is_none() || p.path.parent() != here.as_deref() {
+            return Err("Pick one thing in this folder to rename");
+        }
+        Ok(p.clone())
+    }
+
+    fn start_rename(&mut self) -> Effect {
+        match self.renamable() {
+            Ok(p) => {
+                self.bubble = None;
+                self.typing = Some(Typing {
+                    what: Naming::Rename(p.path.clone()),
+                    text: file_name(&p.path),
+                    at: None,
+                });
+                Effect::Redraw
+            }
+            Err(why) => self.say(why),
+        }
+    }
+
+    fn confirm(&mut self, _now: SystemTime) -> Effect {
+        let Some(t) = self.typing.clone() else {
+            return Effect::None;
+        };
+        let name = t.text.trim().to_string();
+        if name.is_empty() || name == "." || name == ".." {
+            return self.say("Type a name");
+        }
+        if name.contains('/') {
+            return self.say("Names can't have / in them");
+        }
+        match t.what {
+            Naming::Rename(path) => {
+                let Some(dir) = path.parent() else {
+                    return Effect::None;
+                };
+                if file_name(&path) == name {
+                    self.typing = None;
+                    return Effect::Redraw;
+                }
+                let to = dir.join(&name);
+                match ops::rename_noreplace(&path, &to) {
+                    Ok(()) => {
+                        self.typing = None;
+                        for s in &mut self.selection {
+                            if s.path == path {
+                                s.path = to.clone();
+                                s.name = name.clone();
+                            }
+                        }
+                        self.cache = None;
+                        Effect::Redraw
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        self.say("That name is taken")
+                    }
+                    Err(e) => {
+                        self.typing = None;
+                        self.say(&format!("Couldn't rename it: {e}"))
+                    }
+                }
+            }
+            Naming::NewDrop(dir) => match std::fs::create_dir(dir.join(&name)) {
+                Ok(()) => {
+                    self.typing = None;
+                    self.cache = None;
+                    Effect::Redraw
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    self.say("That name is taken")
+                }
+                Err(e) => {
+                    self.typing = None;
+                    self.say(&format!("Couldn't make it: {e}"))
+                }
+            },
+            Naming::AsOneDrop(dir) => {
+                if std::fs::symlink_metadata(dir.join(&name)).is_ok() {
+                    return self.say("That name is taken");
+                }
+                self.typing = None;
+                self.place(Dest::Folder(dir), Mode::Move, Some(name.into()))
+            }
+        }
+    }
+
+    /// Put carried things from the Trash back where they came from.
+    fn put_back(&mut self) -> Effect {
+        if self.busy.is_some() {
+            return self.say("One thing at a time: wait for this one to finish");
+        }
+        let mut items = Vec::new();
+        let mut picked = Vec::new();
+        for p in &self.selection {
+            let Some(t) = self.trash.trashed(&p.path) else {
+                continue;
+            };
+            let (Some(dir), Some(name)) = (t.from.parent(), t.from.file_name()) else {
+                continue;
+            };
+            items.push(Item {
+                src: p.path.clone(),
+                dir: dir.to_path_buf(),
+                name: name.to_os_string(),
+                clash: None,
+            });
+            picked.push(p.clone());
+        }
+        if items.is_empty() {
+            return self.say("Pick something in the Trash to put back");
+        }
+        let job = Job {
+            mode: Mode::Move,
+            items,
+            make_dir: None,
+            trash: self.trash.clone(),
+            force_copy: false,
+            make_parents: true,
+        };
+        self.ask_or_run(job, picked)
     }
 
     fn moved(&mut self, inward: bool, now: SystemTime) -> Effect {
         self.scroll = 0.0;
         self.cache = None;
+        self.bubble = None;
+        self.typing = None;
         self.zoom = Some(Zoom {
             inward,
             started: now,
@@ -404,6 +1115,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ops::Clash;
     use std::fs;
 
     struct Fixture {
@@ -433,11 +1145,13 @@ mod tests {
         fs::write(home.path().join(".hidden"), "").unwrap();
         let state_dir = tempfile::tempdir().unwrap();
         let seen = Seen::load(&state_dir.path().join("seen.tsv"));
+        let trash = Trash::new(home.path().join(".local/share/Trash"));
         let state = State::new(
             None,
             home.path().to_path_buf(),
             seen,
             vec![app("Firefox", "firefox %u")],
+            trash,
         );
         Fixture {
             home,
@@ -478,7 +1192,7 @@ mod tests {
         // A double-click on a folder must not fall through into a subfolder.
         let mut f = fixture();
         let now = SystemTime::now();
-        f.state.on_action(Action::Enter(3), now);
+        f.state.on_action(Action::Enter(4), now);
         let soon = now + ZOOM_TIME / 4;
         assert_eq!(f.state.on_action(Action::Enter(0), soon), Effect::None);
         assert_eq!(f.state.on_action(Action::Ring(0), soon), Effect::None);
@@ -491,7 +1205,7 @@ mod tests {
         let c = f.state.contents(SystemTime::now());
         assert_eq!(
             names(&c.folders),
-            ["Recent", "Downloads", "Applications", "Documents"]
+            ["Recent", "Downloads", "Applications", "Trash", "Documents"]
         );
         assert_eq!(names(&c.files), ["todo.txt"]);
         assert_eq!(c.folders[0].place, Some(Place::Recent));
@@ -502,14 +1216,14 @@ mod tests {
     fn folder_drop_peeks_inside() {
         let mut f = fixture();
         let c = f.state.contents(SystemTime::now());
-        assert_eq!(c.folders[3].peek, ["School", "notes.txt"]);
+        assert_eq!(c.folders[4].peek, ["School", "notes.txt"]);
     }
 
     #[test]
     fn enter_and_ring_back() {
         let mut f = fixture();
         let now = SystemTime::now();
-        assert_eq!(f.state.on_action(Action::Enter(3), now), Effect::Redraw);
+        assert_eq!(f.state.on_action(Action::Enter(4), now), Effect::Redraw);
         assert_eq!(f.state.location.names(), ["Home", "Documents"]);
         assert!(f.state.zoom.is_some_and(|z| z.inward));
         let c = f.state.contents(now);
@@ -527,7 +1241,7 @@ mod tests {
         let mut f = fixture();
         let now = SystemTime::now() + Duration::from_secs(1);
         let docs = f.home.path().join("Documents");
-        f.state.on_action(Action::Enter(3), now);
+        f.state.on_action(Action::Enter(4), now);
         assert_eq!(f.state.seen.get(&docs), Some(now));
     }
 
@@ -636,6 +1350,7 @@ mod tests {
             f.home.path().to_path_buf(),
             Seen::default(),
             vec![],
+            Trash::new(f.home.path().join("Trash")),
         );
         assert_eq!(s.location.names(), ["Home", "Documents", "School"]);
     }
@@ -651,10 +1366,609 @@ mod tests {
     fn zoom_progress_runs_out() {
         let mut f = fixture();
         let now = SystemTime::now();
-        f.state.on_action(Action::Enter(3), now);
+        f.state.on_action(Action::Enter(4), now);
         assert_eq!(f.state.zoom_progress(now), 0.0);
         assert_eq!(f.state.zoom_progress(now + ZOOM_TIME), 1.0);
         let half = f.state.zoom_progress(now + ZOOM_TIME / 2);
         assert!(half > 0.0 && half < 1.0);
+    }
+
+    // ---- F2: moving things ----
+
+    /// Run a job the state handed out, as the worker would.
+    fn finish(f: &mut Fixture, e: Effect, now: SystemTime) -> crate::model::ops::Outcome {
+        let Effect::Run(job) = e else {
+            panic!("expected a job, got {e:?}");
+        };
+        let out = ops::run(&job, &mut |_| {});
+        f.state.on_report(Report::Done(out.clone()), now);
+        out
+    }
+
+    fn file_index(f: &mut Fixture, name: &str) -> usize {
+        let now = SystemTime::now();
+        f.state
+            .contents(now)
+            .files
+            .iter()
+            .position(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn folder_index(f: &mut Fixture, name: &str) -> usize {
+        let now = SystemTime::now();
+        f.state
+            .contents(now)
+            .folders
+            .iter()
+            .position(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+    }
+
+    fn go_into(f: &mut Fixture, name: &str, now: SystemTime) -> SystemTime {
+        let i = folder_index(f, name);
+        f.state.on_action(Action::Enter(i), now);
+        now + ZOOM_TIME
+    }
+
+    fn picked_names(f: &Fixture) -> Vec<&str> {
+        f.state.selection.iter().map(|p| p.name.as_str()).collect()
+    }
+
+    #[test]
+    fn pick_toggles_and_survives_travel() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let todo = file_index(&mut f, "todo.txt");
+        f.state.on_action(Action::PickFile(todo), now);
+        let docs = folder_index(&mut f, "Documents");
+        f.state.on_action(Action::PickFolder(docs), now);
+        assert_eq!(picked_names(&f), ["todo.txt", "Documents"]);
+        let now = go_into(&mut f, "Documents", now);
+        let now = go_into(&mut f, "School", now);
+        f.state.on_action(Action::Ring(0), now);
+        assert_eq!(f.state.selection.len(), 2, "travels with you");
+        f.state.on_action(Action::PickFile(todo), now + ZOOM_TIME);
+        assert_eq!(picked_names(&f), ["Documents"]);
+        f.state.on_action(Action::Unpick(0), now);
+        assert!(f.state.selection.is_empty());
+    }
+
+    #[test]
+    fn special_drops_cant_be_picked() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        for name in ["Recent", "Downloads", "Applications", "Trash"] {
+            let i = folder_index(&mut f, name);
+            f.state.on_action(Action::PickFolder(i), now);
+            assert!(f.state.selection.is_empty(), "{name}");
+            assert!(f.state.message.is_some());
+        }
+    }
+
+    #[test]
+    fn let_go_and_esc_clear() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::LetGo, now);
+        assert!(f.state.selection.is_empty());
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::EmptySpot(10.0, 10.0), now);
+        // Esc closes the bubble first, then lets go, then goes up.
+        f.state.on_action(Action::Escape, now);
+        assert!(f.state.bubble.is_none());
+        assert_eq!(f.state.selection.len(), 1);
+        f.state.on_action(Action::Escape, now);
+        assert!(f.state.selection.is_empty());
+        assert_eq!(f.state.location.names(), ["Home", "Documents"]);
+        f.state.on_action(Action::Escape, now);
+        assert_eq!(f.state.location.names(), ["Home"]);
+    }
+
+    #[test]
+    fn place_one_by_one_runs_a_move_job() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let todo = file_index(&mut f, "todo.txt");
+        f.state.on_action(Action::PickFile(todo), now);
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::EmptySpot(50.0, 60.0), now);
+        let b = f.state.bubble.clone().unwrap();
+        assert_eq!(
+            b.choices,
+            [Choice::OneByOne, Choice::AsOneDrop, Choice::CopyHere]
+        );
+        assert_eq!((b.x, b.y), (50.0, 60.0));
+        let e = f.state.on_action(Action::Choose(Choice::OneByOne), now);
+        assert!(
+            f.state.selection.is_empty(),
+            "carried things go with the job"
+        );
+        assert!(f.state.busy.is_some());
+        let out = finish(&mut f, e, now);
+        assert_eq!(out.error, None);
+        let moved = f.home.path().join("Documents/todo.txt");
+        assert!(moved.exists());
+        assert!(!f.home.path().join("todo.txt").exists());
+        assert!(f.state.busy.is_none());
+        assert_eq!(f.state.seen.get(&moved), Some(now), "moving ends the glow");
+        assert!(names(&f.state.contents(now).files).contains(&"todo.txt"));
+    }
+
+    #[test]
+    fn copy_here_runs_copy() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::EmptySpot(0.0, 0.0), now);
+        let e = f.state.on_action(Action::Choose(Choice::CopyHere), now);
+        finish(&mut f, e, now);
+        assert!(f.home.path().join("todo.txt").exists());
+        assert!(f.home.path().join("Documents/todo.txt").exists());
+    }
+
+    #[test]
+    fn as_one_drop_asks_name_then_runs() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let now = go_into(&mut f, "Documents", now);
+        let notes = file_index(&mut f, "notes.txt");
+        f.state.on_action(Action::PickFile(notes), now);
+        f.state.on_action(Action::EmptySpot(5.0, 6.0), now);
+        assert_eq!(
+            f.state.on_action(Action::Choose(Choice::AsOneDrop), now),
+            Effect::Redraw
+        );
+        let t = f.state.typing.clone().unwrap();
+        assert_eq!(t.at, Some((5.0, 6.0)));
+        // A taken name keeps the field open.
+        f.state.on_action(Action::Type("School".into()), now);
+        f.state.on_action(Action::Confirm, now);
+        assert!(f.state.typing.is_some());
+        assert_eq!(f.state.message.as_deref(), Some("That name is taken"));
+        for _ in 0..6 {
+            f.state.on_action(Action::Erase, now);
+        }
+        f.state.on_action(Action::Type("Both".into()), now);
+        let e = f.state.on_action(Action::Confirm, now);
+        let out = finish(&mut f, e, now);
+        assert_eq!(out.error, None);
+        let both = f.home.path().join("Documents/Both");
+        assert!(both.join("todo.txt").exists());
+        assert!(both.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn put_in_moves_inside_drop() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let docs = folder_index(&mut f, "Documents");
+        let c = f.state.contents(now).clone();
+        assert!(f.state.accepts(&c.folders[docs]));
+        let (trash, recent) = (
+            folder_index(&mut f, "Trash"),
+            folder_index(&mut f, "Recent"),
+        );
+        assert!(f.state.accepts(&c.folders[trash]));
+        assert!(!f.state.accepts(&c.folders[recent]));
+        let e = f.state.on_action(Action::PutIn(docs), now);
+        finish(&mut f, e, now);
+        assert!(f.home.path().join("Documents/todo.txt").exists());
+    }
+
+    #[test]
+    fn picked_folder_has_no_put_in_and_cant_go_in_itself() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let docs = folder_index(&mut f, "Documents");
+        f.state.on_action(Action::PickFolder(docs), now);
+        let c = f.state.contents(now).clone();
+        assert!(!f.state.accepts(&c.folders[docs]));
+        let now = go_into(&mut f, "Documents", now);
+        let e = f.state.on_action(Action::PutIn(0), now); // School
+        assert_eq!(e, Effect::Redraw);
+        assert!(
+            f.state
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("inside itself")
+        );
+        assert_eq!(f.state.selection.len(), 1);
+        assert!(f.home.path().join("Documents/School").is_dir());
+    }
+
+    #[test]
+    fn recent_and_applications_refuse() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let now = go_into(&mut f, "Recent", now);
+        f.state.on_action(Action::EmptySpot(0.0, 0.0), now);
+        assert!(f.state.bubble.is_none());
+        assert_eq!(
+            f.state.message.as_deref(),
+            Some("Recent isn't a real folder")
+        );
+        f.state.on_action(Action::Up, now);
+        let now = go_into(&mut f, "Applications", now + ZOOM_TIME);
+        f.state.on_action(Action::EmptySpot(0.0, 0.0), now);
+        assert_eq!(
+            f.state.message.as_deref(),
+            Some("Only apps live in Applications")
+        );
+        f.state.on_action(Action::Ring(0), now);
+        let i = folder_index(&mut f, "Recent");
+        f.state.on_action(Action::PutIn(i), now + ZOOM_TIME);
+        assert_eq!(
+            f.state.message.as_deref(),
+            Some("Recent isn't a real folder")
+        );
+        assert!(f.home.path().join("todo.txt").exists());
+    }
+
+    #[test]
+    fn apps_stay_in_applications() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let now = go_into(&mut f, "Applications", now);
+        f.state.on_action(Action::PickFile(0), now);
+        assert_eq!(picked_names(&f), ["Firefox"]);
+        f.state.on_action(Action::Ring(0), now);
+        let now = now + ZOOM_TIME;
+        let e = {
+            let i = folder_index(&mut f, "Documents");
+            f.state.on_action(Action::PutIn(i), now)
+        };
+        assert_eq!(e, Effect::Redraw);
+        assert_eq!(
+            f.state.message.as_deref(),
+            Some("Apps stay in Applications")
+        );
+        assert_eq!(f.state.on_action(Action::TrashIt, now), Effect::Redraw);
+        assert_eq!(
+            f.state.message.as_deref(),
+            Some("Apps stay in Applications")
+        );
+        // With a file too: the file goes, the app stays carried.
+        {
+            let i = file_index(&mut f, "todo.txt");
+            f.state.on_action(Action::PickFile(i), now)
+        };
+        let e = {
+            let i = folder_index(&mut f, "Documents");
+            f.state.on_action(Action::PutIn(i), now)
+        };
+        assert_eq!(
+            f.state.message.as_deref(),
+            Some("Apps stay in Applications")
+        );
+        finish(&mut f, e, now);
+        assert!(f.home.path().join("Documents/todo.txt").exists());
+        assert_eq!(picked_names(&f), ["Firefox"]);
+    }
+
+    #[test]
+    fn clash_asks_then_runs_with_answers() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        fs::write(f.home.path().join("notes.txt"), "home").unwrap();
+        fs::write(f.home.path().join("a.txt"), "home a").unwrap();
+        fs::write(f.home.path().join("Documents/a.txt"), "docs a").unwrap();
+        f.state.refresh();
+        {
+            let i = file_index(&mut f, "notes.txt");
+            f.state.on_action(Action::PickFile(i), now)
+        };
+        {
+            let i = file_index(&mut f, "a.txt");
+            f.state.on_action(Action::PickFile(i), now)
+        };
+        {
+            let i = file_index(&mut f, "todo.txt");
+            f.state.on_action(Action::PickFile(i), now)
+        };
+        let docs = folder_index(&mut f, "Documents");
+        assert_eq!(f.state.on_action(Action::PutIn(docs), now), Effect::Redraw);
+        let ask = f.state.ask.as_ref().unwrap();
+        assert_eq!((ask.name(), ask.left()), ("notes.txt".into(), 2));
+        assert!(f.state.busy.is_none(), "nothing runs before the answers");
+        f.state.on_action(Action::Answer(Clash::KeepBoth), now);
+        assert_eq!(f.state.ask.as_ref().unwrap().name(), "a.txt");
+        let e = f.state.on_action(Action::Answer(Clash::Skip), now);
+        assert!(f.state.ask.is_none());
+        let out = finish(&mut f, e, now);
+        assert_eq!(out.error, None);
+        let d = f.home.path().join("Documents");
+        assert_eq!(fs::read_to_string(d.join("notes (2).txt")).unwrap(), "home");
+        assert_eq!(fs::read_to_string(d.join("a.txt")).unwrap(), "docs a");
+        assert!(f.home.path().join("a.txt").exists(), "skipped stays");
+        assert!(d.join("todo.txt").exists());
+    }
+
+    #[test]
+    fn clash_for_all() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        for n in ["x", "y", "z"] {
+            fs::write(f.home.path().join(n), "new").unwrap();
+            fs::write(f.home.path().join("Documents").join(n), "old").unwrap();
+        }
+        f.state.refresh();
+        for n in ["x", "y", "z"] {
+            {
+                let i = file_index(&mut f, n);
+                f.state.on_action(Action::PickFile(i), now)
+            };
+        }
+        {
+            let i = folder_index(&mut f, "Documents");
+            f.state.on_action(Action::PutIn(i), now)
+        };
+        f.state.on_action(Action::Answer(Clash::Skip), now);
+        f.state.on_action(Action::ForAll, now);
+        assert!(f.state.ask.as_ref().unwrap().for_all);
+        let e = f.state.on_action(Action::Answer(Clash::Replace), now);
+        finish(&mut f, e, now);
+        let d = f.home.path().join("Documents");
+        assert_eq!(fs::read_to_string(d.join("x")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(d.join("y")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(d.join("z")).unwrap(), "new");
+        // The replaced ones went to the Trash.
+        let trashed: Vec<String> = f.state.trash.list().into_iter().map(|t| t.name).collect();
+        assert!(trashed.contains(&"y".to_string()) && trashed.contains(&"z".to_string()));
+    }
+
+    #[test]
+    fn esc_on_clash_cancels_all() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        fs::write(f.home.path().join("Documents/todo.txt"), "old").unwrap();
+        f.state.on_action(Action::PickFile(0), now);
+        {
+            let i = folder_index(&mut f, "Documents");
+            f.state.on_action(Action::PutIn(i), now)
+        };
+        assert!(f.state.ask.is_some());
+        f.state.on_action(Action::Escape, now);
+        assert!(f.state.ask.is_none());
+        assert_eq!(f.state.selection.len(), 1, "still carried");
+        assert!(f.home.path().join("todo.txt").exists());
+    }
+
+    #[test]
+    fn one_job_at_a_time() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let docs = folder_index(&mut f, "Documents");
+        let e = f.state.on_action(Action::PutIn(docs), now);
+        assert!(matches!(e, Effect::Run(_)));
+        f.state.on_action(Action::PickFolder(docs), now);
+        let downloads = folder_index(&mut f, "Downloads");
+        assert_eq!(
+            f.state.on_action(Action::PutIn(downloads), now),
+            Effect::Redraw
+        );
+        assert!(
+            f.state
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("One thing at a time")
+        );
+        f.state.on_report(Report::Progress(0.5), now);
+        assert_eq!(f.state.busy.as_ref().unwrap().progress, 0.5);
+    }
+
+    #[test]
+    fn report_done_unpicks_and_keeps_left() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        fs::write(f.home.path().join("b.txt"), "").unwrap();
+        f.state.refresh();
+        {
+            let i = file_index(&mut f, "b.txt");
+            f.state.on_action(Action::PickFile(i), now)
+        };
+        let e = {
+            let i = folder_index(&mut f, "Documents");
+            f.state.on_action(Action::PutIn(i), now)
+        };
+        let Effect::Run(job) = e else { panic!() };
+        let left = job.items[1].src.clone();
+        f.state.on_report(
+            Report::Done(crate::model::ops::Outcome {
+                done: vec![(job.items[0].src.clone(), PathBuf::from("/x"))],
+                skipped: vec![],
+                left: vec![left.clone()],
+                error: Some("Couldn't move b.txt: no".into()),
+            }),
+            now,
+        );
+        assert_eq!(f.state.selection.len(), 1);
+        assert_eq!(f.state.selection[0].path, left);
+        assert_eq!(f.state.message.as_deref(), Some("Couldn't move b.txt: no"));
+    }
+
+    #[test]
+    fn rename_in_place() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::Rename, now);
+        let t = f.state.typing.clone().unwrap();
+        assert_eq!(t.text, "todo.txt");
+        assert_eq!(t.at, None, "typed over the item itself");
+        for _ in 0..4 {
+            f.state.on_action(Action::Erase, now);
+        }
+        f.state.on_action(Action::Type("/x".into()), now);
+        f.state.on_action(Action::Confirm, now);
+        assert!(f.state.typing.is_some(), "a / keeps the field open");
+        f.state.on_action(Action::Erase, now);
+        f.state.on_action(Action::Erase, now);
+        f.state.on_action(Action::Type(".md".into()), now);
+        f.state.on_action(Action::Confirm, now);
+        assert!(f.state.typing.is_none());
+        assert!(f.home.path().join("todo.md").exists());
+        assert_eq!(f.state.selection[0].path, f.home.path().join("todo.md"));
+        // Renaming onto an existing name is refused, field stays.
+        f.state.on_action(Action::Rename, now);
+        f.state.typing.as_mut().unwrap().text = "Documents".into();
+        f.state.on_action(Action::Confirm, now);
+        assert_eq!(f.state.message.as_deref(), Some("That name is taken"));
+        assert!(f.home.path().join("todo.md").exists());
+        f.state.on_action(Action::Escape, now);
+        assert!(f.state.typing.is_none());
+    }
+
+    #[test]
+    fn rename_needs_one_here() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::Rename, now);
+        assert!(f.state.typing.is_none());
+        f.state.on_action(Action::PickFile(0), now);
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::Rename, now);
+        assert!(f.state.typing.is_none(), "not in this folder");
+        assert!(f.state.message.is_some());
+    }
+
+    #[test]
+    fn new_drop() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::EmptySpot(1.0, 2.0), now);
+        assert_eq!(f.state.bubble.as_ref().unwrap().choices, [Choice::NewDrop]);
+        f.state.on_action(Action::Choose(Choice::NewDrop), now);
+        f.state.on_action(Action::Type("Ideas".into()), now);
+        assert_eq!(f.state.on_action(Action::Confirm, now), Effect::Redraw);
+        assert!(f.home.path().join("Ideas").is_dir());
+        assert!(names(&f.state.contents(now).folders).contains(&"Ideas"));
+    }
+
+    #[test]
+    fn trash_and_put_back() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::PickFile(0), now);
+        let e = f.state.on_action(Action::TrashIt, now);
+        finish(&mut f, e, now);
+        let notes = f.home.path().join("Documents/notes.txt");
+        assert!(!notes.exists());
+        f.state.on_action(Action::Ring(0), now);
+        let now = go_into(&mut f, "Trash", now + ZOOM_TIME);
+        let c = f.state.contents(now);
+        assert_eq!(names(&c.files), ["notes.txt"]);
+        assert_eq!(c.files[0].peek, ["from Home › Documents"]);
+        // Inside the Trash nothing is placed or renamed, only put back.
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::Rename, now);
+        assert!(f.state.typing.is_none());
+        let e = f.state.on_action(Action::PutBack, now);
+        finish(&mut f, e, now);
+        assert!(notes.exists());
+        assert!(f.state.trash.list().is_empty());
+    }
+
+    #[test]
+    fn placing_in_trash_throws_away() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let now = go_into(&mut f, "Trash", now);
+        f.state.on_action(Action::EmptySpot(0.0, 0.0), now);
+        assert_eq!(f.state.bubble.as_ref().unwrap().choices, [Choice::OneByOne]);
+        let e = f.state.on_action(Action::Choose(Choice::OneByOne), now);
+        finish(&mut f, e, now);
+        assert!(!f.home.path().join("todo.txt").exists());
+        assert_eq!(names(&f.state.contents(now).files), ["todo.txt"]);
+    }
+
+    #[test]
+    fn put_back_onto_existing_asks() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        let e = f.state.on_action(Action::TrashIt, now);
+        finish(&mut f, e, now);
+        fs::write(f.home.path().join("todo.txt"), "new one").unwrap();
+        let now = go_into(&mut f, "Trash", now);
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::PutBack, now);
+        assert_eq!(f.state.ask.as_ref().unwrap().name(), "todo.txt");
+        let e = f.state.on_action(Action::Answer(Clash::KeepBoth), now);
+        finish(&mut f, e, now);
+        assert_eq!(
+            fs::read_to_string(f.home.path().join("todo.txt")).unwrap(),
+            "new one"
+        );
+        assert!(f.home.path().join("todo (2).txt").exists());
+    }
+
+    #[test]
+    fn copy_path_joins_lines() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        {
+            let i = folder_index(&mut f, "Documents");
+            f.state.on_action(Action::PickFolder(i), now)
+        };
+        let e = f.state.on_action(Action::CopyPath, now);
+        let h = f.home.path();
+        assert_eq!(
+            e,
+            Effect::Copy(format!(
+                "{}\n{}",
+                h.join("todo.txt").display(),
+                h.join("Documents").display()
+            ))
+        );
+    }
+
+    #[test]
+    fn double_click_keeps_selection() {
+        // The app sends Pick, Pick, Open for a double-click.
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::PickFile(0), now);
+        assert!(matches!(
+            f.state.on_action(Action::Open(0), now),
+            Effect::Spawn(..)
+        ));
+        assert!(f.state.selection.is_empty());
+    }
+
+    #[test]
+    fn carried_folder_takes_its_carried_children_along() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        {
+            let i = folder_index(&mut f, "Documents");
+            f.state.on_action(Action::PickFolder(i), now)
+        };
+        let now = go_into(&mut f, "Documents", now);
+        f.state.on_action(Action::PickFile(0), now); // notes.txt
+        f.state.on_action(Action::Ring(0), now);
+        let now = now + ZOOM_TIME;
+        let e = {
+            let i = folder_index(&mut f, "Downloads");
+            f.state.on_action(Action::PutIn(i), now)
+        };
+        let out = finish(&mut f, e, now);
+        assert_eq!(out.error, None);
+        assert!(f.home.path().join("Downloads/Documents/notes.txt").exists());
+        assert!(f.state.selection.is_empty());
     }
 }

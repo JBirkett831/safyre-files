@@ -9,6 +9,7 @@ pub enum Place {
     Folder(PathBuf),
     Recent,
     Applications,
+    Trash,
 }
 
 impl Place {
@@ -17,6 +18,7 @@ impl Place {
             Place::Home => "Home".into(),
             Place::Recent => "Recent".into(),
             Place::Applications => "Applications".into(),
+            Place::Trash => "Trash".into(),
             Place::Folder(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
