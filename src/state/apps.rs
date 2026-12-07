@@ -174,6 +174,9 @@ impl State {
         if self.selection.is_empty() {
             return self.say("Pick something first");
         }
+        // Every change is saved at once, so the file is the truth: another
+        // window's changes are kept.
+        self.groups.reload();
         let ids: Vec<String> = self
             .selection
             .iter()
@@ -252,6 +255,7 @@ impl State {
 
     /// A name typed for one of your drops.
     pub(super) fn confirm_group(&mut self, what: Naming, name: String) -> Effect {
+        self.groups.reload();
         match what {
             Naming::NewGroup => {
                 if let Err(why) = self.groups.add(&name) {
@@ -303,6 +307,7 @@ impl State {
         if names.is_empty() {
             return self.say("Pick one of your drops in Applications");
         }
+        self.groups.reload();
         for n in &names {
             self.groups.remove(n);
         }
@@ -502,6 +507,7 @@ impl State {
         match (done.job.work, done.result) {
             (AppWork::Install { file, .. }, Ok(Some(installed))) => {
                 if let Some(r) = installed.record {
+                    self.ledger.reload();
                     self.ledger.add(r);
                     if let Err(e) = self.ledger.save() {
                         eprintln!("safyre-files: can't write down what was installed: {e}");
@@ -529,6 +535,7 @@ impl State {
             }
             (AppWork::Install { .. }, Ok(None)) => self.message = Some("Installed".into()),
             (AppWork::Uninstall { name, record }, Ok(_)) => {
+                self.ledger.reload();
                 self.ledger.remove(record.kind, &record.key);
                 if let Err(e) = self.ledger.save() {
                     eprintln!("safyre-files: can't write down what was uninstalled: {e}");
@@ -583,6 +590,7 @@ mod tests {
             .groups
             .put(&["Steam.desktop".to_string()], Some("Games"))
             .unwrap();
+        f.state.groups.save().unwrap();
         let now = in_apps(&mut f, SystemTime::now());
         let (folders, files) = shown(&mut f, now);
         assert_eq!(folders, ["Games"]);
@@ -663,6 +671,7 @@ mod tests {
     fn put_apps_in_a_group_and_back_out() {
         let mut f = apps_fixture();
         f.state.groups.add("Games").unwrap();
+        f.state.groups.save().unwrap();
         let now = in_apps(&mut f, SystemTime::now());
         pick_app(&mut f, "Steam", now);
         let i = folder_index(&mut f, "Games");
@@ -707,6 +716,7 @@ mod tests {
             .groups
             .put(&["Steam.desktop".to_string()], Some("Games"))
             .unwrap();
+        f.state.groups.save().unwrap();
         let now = in_apps(&mut f, SystemTime::now());
         let i = folder_index(&mut f, "Games");
         f.state.on_action(Action::PickFolder(i), now);
@@ -742,6 +752,7 @@ mod tests {
                 Some("Games"),
             )
             .unwrap();
+        f.state.groups.save().unwrap();
         let now = in_apps(&mut f, SystemTime::now());
         assert_eq!(f.state.contents(now).folders[0].peek, ["Steam"]);
         let now = go_into(&mut f, "Games", now + ZOOM_TIME);
@@ -760,6 +771,7 @@ mod tests {
     fn apps_still_stay_in_applications() {
         let mut f = apps_fixture();
         f.state.groups.add("Games").unwrap();
+        f.state.groups.save().unwrap();
         let now = in_apps(&mut f, SystemTime::now());
         pick_app(&mut f, "Steam", now);
         let g = folder_index(&mut f, "Games");
@@ -1110,5 +1122,45 @@ mod tests {
                 kind: Installer::AppImage
             }
         );
+    }
+
+    #[test]
+    fn another_windows_changes_are_kept() {
+        let mut f = apps_fixture();
+        let paths = f.state.install_paths.clone();
+        // Another window installs something and makes a drop meanwhile.
+        let mut other = crate::model::install::Ledger::load(&paths.ledger());
+        other.add(Record {
+            kind: Installer::Rpm,
+            key: "tree".into(),
+            desktops: vec!["tree.desktop".into()],
+            from: PathBuf::new(),
+        });
+        other.save().unwrap();
+        let mut groups = crate::model::groups::Groups::load(&paths.config.join("app-groups.tsv"));
+        groups.add("Theirs").unwrap();
+        groups.save().unwrap();
+        // This window installs, and makes a drop.
+        let (p, now) = installer_in_downloads(&mut f, "k.AppImage", SystemTime::now());
+        let Effect::App(job) = f.state.on_action(Action::Install, now) else {
+            panic!("an install job");
+        };
+        f.state
+            .on_report(done(job, Ok(Some(installed("k.desktop", &p)))), now);
+        f.state.on_action(Action::Reply(Reply::No), now);
+        let saved = crate::model::install::Ledger::load(&paths.ledger());
+        assert!(
+            saved.by_desktop("tree.desktop").is_some(),
+            "the other's record kept"
+        );
+        assert!(saved.by_desktop("k.desktop").is_some());
+        f.state.on_action(Action::Ring(0), now);
+        let now = in_apps(&mut f, now + ZOOM_TIME);
+        f.state.on_action(Action::EmptySpot(1.0, 1.0), now);
+        f.state.on_action(Action::Choose(Choice::NewDrop), now);
+        f.state.on_action(Action::Type("Mine".into()), now);
+        f.state.on_action(Action::Confirm, now);
+        let g = crate::model::groups::Groups::load(&paths.config.join("app-groups.tsv"));
+        assert!(g.get("Theirs").is_some() && g.get("Mine").is_some());
     }
 }

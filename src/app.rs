@@ -147,6 +147,19 @@ fn run_window(
     el.run_app(&mut app)?;
     // Closing mid-copy: stop it cleanly rather than leave a partial copy.
     app.worker.finish();
+    // Closing mid-install: the install goes on (dnf is never stopped
+    // half way), so wait for it and write down what it installed.
+    if app.state.app_busy.is_some() {
+        eprintln!("safyre-files: finishing the install before leaving");
+    }
+    while app.state.app_busy.is_some() {
+        if let Some(r) = app.worker.recv_timeout(Duration::from_secs(1)) {
+            // Its follow-ups (throwing the installer away, the question)
+            // wait for next time.
+            let _ = app.state.on_report(r, SystemTime::now());
+            app.state.question = None;
+        }
+    }
     if app.state.picker.is_some() && app.error.is_none() {
         // Closed without an answer: cancelled.
         app.finish(Answer::Cancelled);

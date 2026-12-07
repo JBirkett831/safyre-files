@@ -221,6 +221,11 @@ impl Worker {
         self.rx.try_recv().ok()
     }
 
+    /// Wait up to `d` for a report.
+    pub fn recv_timeout(&self, d: Duration) -> Option<Report> {
+        self.rx.recv_timeout(d).ok()
+    }
+
     /// The window is closing: stop the running copy at its next chunk
     /// (its partial is removed, the original stays whole), take no more
     /// jobs, and wait for the thread.
@@ -332,6 +337,11 @@ mod tests {
             paths: paths.clone(),
         };
         w.app(job.clone()).unwrap();
+        // The window's way of waiting, once it has closed.
+        assert!(matches!(
+            w.recv_timeout(Duration::from_secs(5)),
+            Some(Report::AppProgress(_) | Report::AppDone(_))
+        ));
         let mut done = None;
         let mut progress = Vec::new();
         while done.is_none() {

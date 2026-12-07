@@ -75,6 +75,11 @@ impl Groups {
         g
     }
 
+    /// Read the file again (another window may have changed it).
+    pub fn reload(&mut self) {
+        *self = Groups::load(&self.file.clone());
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let mut text = String::new();
         for g in &self.groups {

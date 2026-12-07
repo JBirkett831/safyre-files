@@ -219,6 +219,11 @@ impl Ledger {
         l
     }
 
+    /// Read the file again (another window may have changed it).
+    pub fn reload(&mut self) {
+        *self = Ledger::load(&self.file.clone());
+    }
+
     pub fn save(&self) -> std::io::Result<()> {
         let mut text = String::new();
         for r in &self.records {
