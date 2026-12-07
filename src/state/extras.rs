@@ -6,6 +6,7 @@ use super::{Effect, State};
 use crate::model::{
     apps::{TERMINAL, exec_with},
     openwith,
+    peek::Peek,
     place::Location,
     search::{self, Entry},
 };
@@ -80,10 +81,87 @@ pub struct Hit {
     pub trail: String,
 }
 
+/// Peek: a quick look inside one file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeekView {
+    pub path: PathBuf,
+    pub name: String,
+    /// None while it is being read.
+    pub content: Option<Peek>,
+    /// Text: the first line shown.
+    pub line: usize,
+}
+
+/// A line of peeked text is this high (scrolling moves by lines).
+pub const PEEK_LINE: f32 = 15.0;
+
 /// Results shown at most.
 pub const HITS: usize = 5;
 
 impl State {
+    /// Peek at file `i` here, or (None) at the one carried file.
+    pub(super) fn start_peek(&mut self, i: Option<usize>, now: SystemTime) -> Effect {
+        let _ = now;
+        let (path, name) = match i {
+            Some(i) => {
+                let Some(f) = self.at_hand(now).files.get(i).cloned() else {
+                    return Effect::None;
+                };
+                // Apps are launched, not looked inside.
+                match (f.app, f.path) {
+                    (None, Some(path)) => (path, f.name),
+                    _ => return Effect::None,
+                }
+            }
+            None if self.can_peek() => {
+                let p = &self.selection[0];
+                (p.path.clone(), p.name.clone())
+            }
+            None => return self.say("Pick one file to peek at"),
+        };
+        self.bubble = None;
+        self.search = None;
+        self.peek = Some(PeekView {
+            path: path.clone(),
+            name,
+            content: None,
+            line: 0,
+        });
+        Effect::Peek(path)
+    }
+
+    /// While peeking: what an action does (it is modal).
+    pub(super) fn peeking(&mut self, a: &super::Action) -> Effect {
+        use super::Action;
+        match a {
+            Action::Escape | Action::Dismiss | Action::Peek(_) => {
+                self.peek = None;
+                Effect::Redraw
+            }
+            Action::Scroll(dy) => {
+                if let Some(p) = &mut self.peek
+                    && let Some(Peek::Text { lines, .. }) = &p.content
+                {
+                    let step = (dy / PEEK_LINE).round() as i64;
+                    let last = lines.len().saturating_sub(1) as i64;
+                    p.line = (p.line as i64 + step).clamp(0, last) as usize;
+                }
+                Effect::Redraw
+            }
+            _ => Effect::None,
+        }
+    }
+
+    pub(super) fn peeked(&mut self, path: PathBuf, peek: Peek) -> Effect {
+        match &mut self.peek {
+            Some(p) if p.path == path && p.content.is_none() => {
+                p.content = Some(peek);
+                Effect::Redraw
+            }
+            _ => Effect::None,
+        }
+    }
+
     /// Whether `name` is lit by the search under way.
     pub fn lit(&self, name: &str) -> Option<bool> {
         let q = self.search.as_ref()?.query.trim().to_lowercase();
@@ -230,6 +308,11 @@ impl State {
         s.index = Some(entries);
         self.rehit(SystemTime::now());
         Effect::Redraw
+    }
+
+    /// Whether Peek is offered: one file carried.
+    pub fn can_peek(&self) -> bool {
+        self.can_open_with()
     }
 
     /// Whether Open with… is offered: one file carried.
@@ -700,5 +783,106 @@ mod tests {
         f.state.on_action(Action::ToggleHidden, now);
         type_in(&mut f, ".hid", now);
         assert_eq!(hit_names(&f), [".hidden"]);
+    }
+
+    #[test]
+    fn space_peeks_bead_under_pointer() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let i = file_index(&mut f, "todo.txt");
+        let path = f.home.path().join("todo.txt");
+        assert_eq!(
+            f.state.on_action(Action::Peek(Some(i)), now),
+            Effect::Peek(path.clone())
+        );
+        let p = f.state.peek.clone().unwrap();
+        assert_eq!((p.name.as_str(), p.content.as_ref()), ("todo.txt", None));
+        // Another file's answer (an older peek) is ignored.
+        f.state.on_report(
+            crate::worker::Report::Peeked {
+                path: f.home.path().join("other"),
+                peek: Peek::Nothing("x".into()),
+            },
+            now,
+        );
+        assert_eq!(f.state.peek.as_ref().unwrap().content, None);
+        let text = Peek::Text {
+            lines: vec!["hello".into()],
+            cut: false,
+        };
+        f.state.on_report(
+            crate::worker::Report::Peeked {
+                path: path.clone(),
+                peek: text.clone(),
+            },
+            now,
+        );
+        assert_eq!(f.state.peek.as_ref().unwrap().content, Some(text));
+        assert!(
+            f.state.seen.get(&path).is_none(),
+            "looking doesn't end the glow"
+        );
+        assert!(f.state.selection.is_empty(), "nor pick it up");
+    }
+
+    #[test]
+    fn peek_from_the_menu() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::Peek(None), now);
+        assert!(f.state.peek.is_none());
+        assert!(f.state.message.is_some());
+        let i = file_index(&mut f, "todo.txt");
+        f.state.on_action(Action::PickFile(i), now);
+        assert!(f.state.can_peek());
+        let e = f.state.on_action(Action::Peek(None), now);
+        assert_eq!(e, Effect::Peek(f.home.path().join("todo.txt")));
+        assert_eq!(f.state.selection.len(), 1, "still carried");
+    }
+
+    #[test]
+    fn any_click_or_escape_closes_peek() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let i = file_index(&mut f, "todo.txt");
+        for close in [
+            Action::Escape,
+            Action::Dismiss,
+            Action::Peek(None),
+            Action::Peek(Some(0)),
+        ] {
+            f.state.on_action(Action::Peek(Some(i)), now);
+            assert!(f.state.peek.is_some());
+            // Nothing else happens meanwhile.
+            assert_eq!(f.state.on_action(Action::Up, now), Effect::None);
+            assert_eq!(
+                f.state.on_action(Action::Type("a".into()), now),
+                Effect::None
+            );
+            assert!(f.state.search.is_none());
+            f.state.on_action(close, now);
+            assert!(f.state.peek.is_none());
+        }
+        // Scrolling moves through text.
+        f.state.on_action(Action::Peek(Some(i)), now);
+        f.state.peek.as_mut().unwrap().content = Some(Peek::Text {
+            lines: (0..100).map(|n| n.to_string()).collect(),
+            cut: false,
+        });
+        f.state.on_action(Action::Scroll(45.0), now);
+        assert_eq!(f.state.peek.as_ref().unwrap().line, 3);
+        f.state.on_action(Action::Scroll(-1000.0), now);
+        assert_eq!(f.state.peek.as_ref().unwrap().line, 0);
+        f.state.on_action(Action::Scroll(100000.0), now);
+        assert_eq!(f.state.peek.as_ref().unwrap().line, 99);
+    }
+
+    #[test]
+    fn apps_and_folders_are_not_peeked() {
+        let mut f = fixture_with_apps(&["Firefox"]);
+        let now = go_into(&mut f, "Applications", SystemTime::now());
+        let i = file_index(&mut f, "Firefox");
+        assert_eq!(f.state.on_action(Action::Peek(Some(i)), now), Effect::None);
+        assert!(f.state.peek.is_none());
     }
 }

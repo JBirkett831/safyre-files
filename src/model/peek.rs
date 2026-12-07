@@ -46,13 +46,19 @@ pub enum Peek {
 }
 
 /// Premultiplied RGBA pixels.
-#[derive(Debug, PartialEq)]
+#[derive(PartialEq)]
 pub struct Picture {
     /// Different for every picture made (the window keeps one texture).
     pub id: u64,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Picture #{} {}x{}", self.id, self.width, self.height)
+    }
 }
 
 /// Look inside `path`. `scratch`: a folder of our own where a PDF's page

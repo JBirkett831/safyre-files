@@ -27,7 +27,7 @@ mod apps;
 mod extras;
 mod picker;
 pub use apps::{AppBusy, Question, Reply};
-pub use extras::{HITS, Hit, OpenWith, Search, With};
+pub use extras::{HITS, Hit, OpenWith, PEEK_LINE, PeekView, Search, With};
 pub use picker::{Control, Picking};
 
 /// How long zooming in or out takes.
@@ -131,6 +131,9 @@ pub enum Action {
     Next(i32),
     /// Search: fly to this result.
     Fly(usize),
+    /// Peek at this file here, or (None) at the one carried file; while
+    /// peeking, closes it.
+    Peek(Option<usize>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -151,6 +154,8 @@ pub enum Effect {
         roots: Vec<PathBuf>,
         hidden: bool,
     },
+    /// Look inside this file for Peek (off the thread).
+    Peek(PathBuf),
 }
 
 /// Something carried.
@@ -324,6 +329,8 @@ pub struct State {
     pub found: Option<PathBuf>,
     /// Scroll what search found into view (once).
     pub seek_found: bool,
+    /// Peek, while it is open.
+    pub peek: Option<PeekView>,
     cache: Option<Cached>,
     /// What the last frame showed: clicks name items by their place in it.
     drawn: Option<(Place, Contents)>,
@@ -364,6 +371,7 @@ impl State {
             search: None,
             found: None,
             seek_found: false,
+            peek: None,
             location,
             show_hidden: false,
             scroll: 0.0,
@@ -803,6 +811,10 @@ impl State {
         if let Some(effect) = self.picker_action(&a, now) {
             return effect;
         }
+        // Peek is on top of everything while it is open.
+        if self.peek.is_some() {
+            return self.peeking(&a);
+        }
         // The Open with list must be answered first.
         if self.open_with.is_some() {
             return match a {
@@ -864,6 +876,7 @@ impl State {
                 Effect::Redraw
             }
             Action::Next(step) => self.search_next(step),
+            Action::Peek(i) => self.start_peek(i, now),
             Action::Fly(k) => self.fly(k, now),
             // Still zooming: a double-click's second click must not fall
             // into whatever is under the pointer now.
@@ -1272,6 +1285,7 @@ impl State {
                 hidden,
                 entries,
             } => return self.indexed(roots, hidden, entries),
+            Report::Peeked { path, peek } => return self.peeked(path, peek),
             Report::Progress(f) => {
                 if let Some(b) = &mut self.busy {
                     b.progress = f;

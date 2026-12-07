@@ -27,6 +27,11 @@ pub enum Report {
     /// How far the running install or uninstall has got, 0..=1.
     AppProgress(f32),
     AppDone(Box<AppDone>),
+    /// What Peek shows for `path`.
+    Peeked {
+        path: PathBuf,
+        peek: crate::model::peek::Peek,
+    },
     /// The names to search, gathered under `roots`.
     Indexed {
         roots: Vec<PathBuf>,
@@ -235,6 +240,24 @@ impl Worker {
             });
         if let Err(e) = spawned {
             eprintln!("safyre-files: can't start searching: {e}");
+        }
+    }
+
+    /// Look inside `path` for Peek, on a thread of its own (a PDF can take
+    /// a few seconds). `scratch`: a private folder for a PDF's page.
+    pub fn peek(&self, path: PathBuf, scratch: PathBuf) {
+        let (out, wake, runner) = (self.out.clone(), self.wake.clone(), self.runner.clone());
+        let spawned = std::thread::Builder::new()
+            .name("safyre-files-peek".into())
+            .spawn(move || {
+                let peek = crate::model::peek::peek(&path, &*runner, &scratch);
+                let _ = out.send(Report::Peeked { path, peek });
+                if let Ok(w) = wake.lock() {
+                    w();
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("safyre-files: can't peek: {e}");
         }
     }
 
@@ -453,5 +476,42 @@ mod tests {
         let moved = d.path().join("to/a").exists();
         let kept = fs::metadata(d.path().join("a")).is_ok_and(|m| m.len() == 64 << 20);
         assert!(moved != kept, "moved {moved} kept {kept}");
+    }
+
+    #[test]
+    fn peek_and_index_run_off_thread() {
+        use crate::model::install::run::fake::FakeRunner;
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("a.txt"), "hello").unwrap();
+        let (woke_tx, woke) = mpsc::channel();
+        let w = Worker::start_with(
+            move || {
+                let _ = woke_tx.send(());
+            },
+            Arc::new(FakeRunner::default()),
+        );
+        w.peek(d.path().join("a.txt"), d.path().to_path_buf());
+        w.index(vec![d.path().to_path_buf()], false);
+        let (mut peeked, mut indexed) = (None, None);
+        while peeked.is_none() || indexed.is_none() {
+            woke.recv_timeout(Duration::from_secs(5)).expect("woken");
+            while let Some(r) = w.try_recv() {
+                match r {
+                    Report::Peeked { path, peek } => peeked = Some((path, peek)),
+                    Report::Indexed { entries, .. } => indexed = Some(entries),
+                    _ => {}
+                }
+            }
+        }
+        let (path, peek) = peeked.unwrap();
+        assert_eq!(path, d.path().join("a.txt"));
+        assert_eq!(
+            peek,
+            crate::model::peek::Peek::Text {
+                lines: vec!["hello".into()],
+                cut: false
+            }
+        );
+        assert_eq!(indexed.unwrap()[0].name, "a.txt");
     }
 }

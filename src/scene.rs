@@ -55,6 +55,24 @@ pub enum Item {
         ry: f32,
         strength: f32,
     },
+    /// A peeked picture, in its own colours: centre and size.
+    Picture {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pic: std::sync::Arc<crate::model::peek::Picture>,
+        alpha: f32,
+    },
+    /// Text starting at `x` (left-aligned), its middle at `y`.
+    Line {
+        x: f32,
+        y: f32,
+        text: String,
+        size: f32,
+        grey: f32,
+        alpha: f32,
+    },
     /// Items after this are faded out past this oval's edge (None: not).
     Clip(Option<Oval>),
     /// Text centred on `x`, its middle at `y`.
@@ -111,6 +129,7 @@ pub enum Target {
 /// What can be done with what is carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Menu {
+    Peek,
     OpenWith,
     Install,
     Uninstall,
@@ -127,6 +146,7 @@ pub enum Menu {
 impl Menu {
     pub fn label(self) -> &'static str {
         match self {
+            Menu::Peek => "Peek",
             Menu::OpenWith => "Open with…",
             Menu::Install => "Install",
             Menu::Uninstall => "Uninstall",
@@ -787,7 +807,9 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         h: frame.ry * 4.0,
     };
     let overwrite = state.picker.as_ref().and_then(|p| p.overwrite.as_ref());
-    if let Some(o) = &state.open_with {
+    if let Some(p) = &state.peek {
+        peek_view(p, scene, frame);
+    } else if let Some(o) = &state.open_with {
         open_with_list(state, o, scene, frame, &mut modal);
     } else if let Some(q) = &state.question {
         under = Target::Block;
@@ -960,6 +982,74 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     scene.targets.clear();
     scene.targets.push((whole, under));
     scene.targets.extend(modal);
+}
+
+/// Peek: a big pill in the middle with the file's name and what is in it.
+/// A click anywhere closes it.
+fn peek_view(p: &crate::state::PeekView, scene: &mut Scene, frame: Oval) {
+    use crate::model::peek::Peek;
+    let ui = |x, y, text: &str, max_w, grey| label(x, y, text, UI_SIZE, 1.0, max_w, grey, 1.0);
+    let (bw, bh) = (frame.rx * 1.3, frame.ry * 1.3);
+    let (x, y, w) = fit(frame, frame.cx, frame.cy, bw, bh).unwrap_or((frame.cx, frame.cy, bw));
+    let h = bh;
+    scene.items.push(Item::Pill {
+        x,
+        y,
+        w,
+        h,
+        alpha: 1.0,
+    });
+    let top = y - h / 2.0 + 6.0 + ROW / 2.0;
+    scene.items.push(ui(x, top, &p.name, w - 24.0, 0.35));
+    // The room below the name.
+    let (ax, ay) = (x, top + ROW / 2.0 + (h - ROW - 18.0) / 2.0 + 2.0);
+    let (aw, ah) = (w - 24.0, h - ROW - 18.0);
+    match &p.content {
+        None => scene.items.push(ui(ax, ay, "Looking…", aw, 0.5)),
+        Some(Peek::Nothing(why)) => scene.items.push(ui(ax, ay, why, aw, 0.4)),
+        Some(Peek::Picture(pic)) => {
+            let (pw, ph) = (pic.width as f32, pic.height as f32);
+            // As big as fits, never blown up past twice its size.
+            let k = (aw / pw).min(ah / ph).min(2.0);
+            scene.items.push(Item::Picture {
+                x: ax,
+                y: ay,
+                w: pw * k,
+                h: ph * k,
+                pic: pic.clone(),
+                alpha: 1.0,
+            });
+        }
+        Some(Peek::Text { lines, cut }) => {
+            let size = UI_SIZE - 0.5;
+            let fit_lines = ((ah / crate::state::PEEK_LINE).floor() as usize).max(1);
+            let left = ax - aw / 2.0;
+            let first_y = ay - ah / 2.0 + crate::state::PEEK_LINE / 2.0;
+            let shown: Vec<&String> = lines.iter().skip(p.line).take(fit_lines).collect();
+            let more = *cut && p.line + fit_lines >= lines.len();
+            for (k, line) in shown.iter().enumerate() {
+                let text = truncate_label(line, chars_for(aw, size));
+                scene.items.push(Item::Line {
+                    x: left,
+                    y: first_y + crate::state::PEEK_LINE * k as f32,
+                    text,
+                    size,
+                    grey: 0.15,
+                    alpha: 1.0,
+                });
+            }
+            if more && shown.len() < fit_lines {
+                scene.items.push(Item::Line {
+                    x: left,
+                    y: first_y + crate::state::PEEK_LINE * shown.len() as f32,
+                    text: "…".into(),
+                    size,
+                    grey: 0.5,
+                    alpha: 1.0,
+                });
+            }
+        }
+    }
 }
 
 /// What is typed, and where Enter would fly: near the top of the oval,
@@ -1193,6 +1283,9 @@ fn menu(state: &State) -> Vec<Menu> {
         Some((_, crate::model::install::Removal::System)) => m.push(Menu::System),
         None => {}
     }
+    if state.can_peek() {
+        m.push(Menu::Peek);
+    }
     if state.can_open_with() {
         m.push(Menu::OpenWith);
     }
@@ -1376,7 +1469,12 @@ mod tests {
                     Item::Bead { x, y, .. } | Item::Label { x, y, .. } => {
                         assert!(inside(*x, *y), "{item:?}")
                     }
-                    Item::Ring { .. } | Item::Clip(_) | Item::Pill { .. } | Item::Spot { .. } => {}
+                    Item::Ring { .. }
+                    | Item::Clip(_)
+                    | Item::Pill { .. }
+                    | Item::Spot { .. }
+                    | Item::Picture { .. }
+                    | Item::Line { .. } => {}
                 }
             }
         }
@@ -2312,5 +2410,102 @@ mod tests {
         let (x, y) = centre(&spot[0].0);
         assert_eq!(hit(&scene, x, y), Target::File(j));
         assert!(!s.seek_found, "only once");
+    }
+
+    #[test]
+    fn peek_shows_picture_or_lines_inside_oval() {
+        use crate::model::peek::{Peek, Picture};
+        let d = home();
+        let mut s = state(d.path());
+        let pic = std::sync::Arc::new(Picture {
+            id: 7,
+            width: 400,
+            height: 100,
+            rgba: vec![0; 400 * 100 * 4],
+        });
+        s.peek = Some(crate::state::PeekView {
+            path: d.path().join("todo.txt"),
+            name: "todo.txt".into(),
+            content: None,
+            line: 0,
+        });
+        for (w, h) in [(W, H), (420.0, 300.0)] {
+            let scene = build(&mut s, w, h, settled());
+            pills_inside(&scene, w, h);
+            assert!(texts(&scene).iter().any(|t| t == "Looking…"));
+            assert_eq!(
+                hit(&scene, w / 2.0, h / 2.0),
+                Target::Dismiss,
+                "a click closes it"
+            );
+        }
+        s.peek.as_mut().unwrap().content = Some(Peek::Picture(pic.clone()));
+        for (w, h) in [(W, H), (420.0, 300.0)] {
+            let scene = build(&mut s, w, h, settled());
+            pills_inside(&scene, w, h);
+            let shown: Vec<_> = scene
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Picture {
+                        x,
+                        y,
+                        w: pw,
+                        h: ph,
+                        pic: p,
+                        ..
+                    } => Some((*x, *y, *pw, *ph, p.id)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(shown.len(), 1);
+            let (x, y, pw, ph, id) = shown[0];
+            assert_eq!(id, 7);
+            assert!((pw / ph - 4.0).abs() < 0.01, "keeps its shape");
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                assert!(inside_frame(w, h, x + sx * pw / 2.0, y + sy * ph / 2.0));
+            }
+        }
+        s.peek.as_mut().unwrap().content = Some(Peek::Text {
+            lines: (0..200).map(|n| format!("line {n}")).collect(),
+            cut: true,
+        });
+        s.peek.as_mut().unwrap().line = 10;
+        let scene = build(&mut s, W, H, settled());
+        let lines: Vec<(f32, String)> = scene
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Line { x, text, .. } => Some((*x, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(lines.len() > 5 && lines.len() < 200);
+        assert_eq!(lines[0].1, "line 10");
+        assert!(lines.iter().all(|l| l.0 == lines[0].0), "left-aligned");
+        for i in &scene.items {
+            if let Item::Line { x, y, .. } = i {
+                assert!(inside_frame(W, H, *x, *y));
+            }
+        }
+        s.peek.as_mut().unwrap().content = Some(Peek::Nothing("Can't".into()));
+        let scene = build(&mut s, W, H, settled());
+        assert!(texts(&scene).iter().any(|t| t == "Can't"));
+        assert!(texts(&scene).iter().any(|t| t == "todo.txt"));
+    }
+
+    #[test]
+    fn menu_offers_peek_for_one_file() {
+        let d = home();
+        let mut s = state(d.path());
+        let i = s
+            .contents(settled())
+            .files
+            .iter()
+            .position(|f| f.name == "todo.txt")
+            .unwrap();
+        s.on_action(Action::PickFile(i), settled());
+        let scene = build(&mut s, W, H, settled());
+        assert!(menus(&scene).contains(&Menu::Peek));
     }
 }

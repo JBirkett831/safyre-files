@@ -1,7 +1,8 @@
 #version 300 es
 // Everything Safyre Files draws: folder drops, file beads, rings, text and
-// app icons. Black, white and grey only; light from the top left, as in
-// meniscus. Output is premultiplied.
+// app icons. Black, white and grey only (a peeked picture keeps its own
+// colours); light from the top left, as in meniscus. Output is
+// premultiplied.
 precision highp float;
 
 in vec2 v_local;
@@ -9,7 +10,7 @@ in vec2 v_uv;
 in vec2 v_pos;            // logical px, origin top left
 out vec4 frag;
 
-uniform int kind;        // 0 drop, 1 bead, 2 ring, 3 text, 4 icon, 5 pill, 6 put-in spot
+uniform int kind;        // 0 drop, 1 bead, 2 ring, 3 text, 4 icon, 5 pill, 6 put-in spot, 7 picture
 uniform vec2 shape;      // half-size of the shape (logical px)
 uniform float px;        // one physical pixel in logical px
 uniform float glow;      // 0..1: how new it is
@@ -144,6 +145,10 @@ void main() {
         c = pill(v_local);
     } else if (kind == 6) {
         c = spot(v_local);
+    } else if (kind == 7) {
+        // A peeked picture: the user's own, in its own colours
+        // (premultiplied already).
+        c = texture(tex, v_uv);
     } else if (kind == 3) {
         float a = texture(tex, v_uv).a;
         c = vec4(vec3(grey), 1.0) * a;

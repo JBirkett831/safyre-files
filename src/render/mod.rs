@@ -48,6 +48,8 @@ pub struct Renderer {
     fonts: text::Fonts,
     texts: text::Cache<Option<Tex>>,
     icons: HashMap<String, Option<Tex>>,
+    /// The peeked picture's texture (one at a time) and its id.
+    picture: Option<(u64, Tex)>,
     scale: f32,
 }
 
@@ -120,6 +122,7 @@ impl Renderer {
                 fonts: text::Fonts::load(),
                 texts: text::Cache::default(),
                 icons: HashMap::new(),
+                picture: None,
                 scale: 1.0,
             })
         }
@@ -223,6 +226,61 @@ impl Renderer {
                 }
                 Item::Spot { x, y, r, alpha } => {
                     self.set(6, (*x, *y), (r + 4.0, r + 4.0), (*r, *r), 0.0, *alpha);
+                    self.quad();
+                }
+                Item::Picture {
+                    x,
+                    y,
+                    w,
+                    h,
+                    pic,
+                    alpha,
+                } => {
+                    if self.picture.as_ref().map(|p| p.0) != Some(pic.id) {
+                        if let Some((_, old)) = self.picture.take() {
+                            // SAFETY: the texture belongs to this context.
+                            unsafe { self.gl.delete_texture(old.tex) }
+                        }
+                        let raster = text::Raster {
+                            width: pic.width,
+                            height: pic.height,
+                            rgba: pic.rgba.clone(),
+                        };
+                        self.picture = Self::upload(&self.gl, &raster, 1.0).map(|t| (pic.id, t));
+                    }
+                    if let Some((_, tex)) = &self.picture {
+                        let tex = tex.tex;
+                        let half = (w / 2.0, h / 2.0);
+                        self.set(7, (*x, *y), half, half, 0.0, *alpha);
+                        self.texture(tex);
+                        self.quad();
+                    }
+                }
+                Item::Line {
+                    x,
+                    y,
+                    text,
+                    size,
+                    grey,
+                    alpha,
+                } => {
+                    let px = (size * self.scale).round().max(1.0);
+                    let Some((tex, tw, th)) = self.text(text, px) else {
+                        continue;
+                    };
+                    self.set(
+                        3,
+                        (x + tw / 2.0, *y),
+                        (tw / 2.0, th / 2.0),
+                        (0.0, 0.0),
+                        0.0,
+                        *alpha,
+                    );
+                    // SAFETY: as above.
+                    unsafe {
+                        self.gl.uniform_1_f32(self.u.grey.as_ref(), *grey);
+                    }
+                    self.texture(tex);
                     self.quad();
                 }
                 Item::Label {

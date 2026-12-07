@@ -263,6 +263,15 @@ impl App {
                 self.redraw();
             }
             Effect::Index { roots, hidden } => self.worker.index(roots, hidden),
+            Effect::Peek(path) => {
+                // A private folder of this user's for a PDF's page.
+                let scratch = std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .filter(|d| d.is_absolute() && d.is_dir())
+                    .unwrap_or_else(std::env::temp_dir);
+                self.worker.peek(path, scratch);
+                self.redraw();
+            }
             Effect::Copy(text) => {
                 spawn("wl-copy", &["--".into(), text]);
                 self.redraw();
@@ -291,6 +300,7 @@ impl App {
             Target::PutIn(i) => self.act(Action::PutIn(i)),
             Target::Carried(i) => self.act(Action::Unpick(i)),
             Target::Menu(m) => self.act(match m {
+                Menu::Peek => Action::Peek(None),
                 Menu::OpenWith => Action::With(crate::state::With::Start),
                 Menu::Install => Action::Install,
                 Menu::Uninstall | Menu::System => Action::Uninstall,
@@ -352,6 +362,26 @@ impl App {
             }
             return;
         }
+        // Peek: Space or Esc closes it, arrows scroll its text.
+        if self.state.peek.is_some() {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape | NamedKey::Space | NamedKey::Enter) => {
+                    self.act(Action::Peek(None))
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    self.act(Action::Scroll(crate::state::PEEK_LINE))
+                }
+                Key::Named(NamedKey::ArrowUp) => self.act(Action::Scroll(-crate::state::PEEK_LINE)),
+                Key::Named(NamedKey::PageDown) => {
+                    self.act(Action::Scroll(crate::state::PEEK_LINE * 20.0))
+                }
+                Key::Named(NamedKey::PageUp) => {
+                    self.act(Action::Scroll(-crate::state::PEEK_LINE * 20.0))
+                }
+                _ => {}
+            }
+            return;
+        }
         // A name being typed takes the keyboard.
         if self.state.typing.is_some() {
             match &event.logical_key {
@@ -386,6 +416,13 @@ impl App {
                 self.act(Action::Next(1))
             }
             Key::Named(NamedKey::ArrowUp) if searching => self.act(Action::Next(-1)),
+            // Space peeks at the file under the pointer, else the one carried.
+            Key::Named(NamedKey::Space) if !searching && !asking => {
+                match scene::hit(&self.scene, self.pointer.0, self.pointer.1) {
+                    Target::File(i) => self.act(Action::Peek(Some(i))),
+                    _ => self.act(Action::Peek(None)),
+                }
+            }
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => {
                 self.act(Action::ToggleHidden)
             }
