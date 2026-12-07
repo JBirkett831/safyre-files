@@ -208,4 +208,49 @@ App loop: winit `ApplicationHandler`; window title "Files", app_id `safyre-files
 
 ## Progress notes
 
-(fill in as tasks complete)
+Tasks 1–7 done 2026-12-07 overnight (owner asleep, asked for no questions). Task 8: desktop entry + README done; package spec drafted on safyre-os branch `safyre-files-package` (commit pin PLACEHOLDER). Creating the public GitHub repo was blocked by the permission system: owner to approve, then push, pin, COPR.
+
+Ledger (rulings, review, deferred minors):
+
+```
+# SDD ledger — plan: /home/safyre/safyre-files/docs/superpowers/plans/2026-12-07-safyre-files-f1-look-around.md
+Pre-flight: Task 2 finishes folder_glow declared in Task 1 (ok); Task 6 consumes Tasks 1-5 as declared; Task 7 consumes Scene/hit/on_action (ok). Spec reachable.
+Ruling: work on branch f1-look-around in the new repo — owner asleep, main left for merge — cheap if wrong.
+Task 1: complete (commits 93d133d..ec9aea6, tests: cargo test → test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s)
+Task 2: complete (commits ec9aea6..180b52b, tests: cargo test --lib → test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s)
+Task 2: Ruling: gate script let a clippy error through (pipe to tail); fixed with pipefail, fix commit 0b5bf4a — none
+Task 3: Ruling: items laid out in the oval's inscribed rectangle (rx/√2 × ry/√2), not per-row chords — rows don't reflow while scrolling and everything provably stays inside — costs some empty space at the oval's top/bottom middle
+Task 3: complete (commits 180b52b..2ae97fa, tests: cargo test --lib → test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s)
+Task 4: real-home timing 0 ms / 16 items — but this home is <3 days old, so every top folder is 'new' and not descended; true worst case not yet measured on an aged home
+Task 4: complete (commits 2ae97fa..2aa4d11, tests: cargo test --lib → test result: ok. 39 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s)
+Task 5: Ruling: App gained a 'file' field (its .desktop path) — needed to mark launched apps seen (Task 6) — none
+Task 5: complete (commits 2aa4d11..1887577, tests: cargo test --lib → test result: ok. 50 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.01s)
+Task 6: Ruling: State::new takes the app list (apps: Vec<App>) so tests control it; Shown gained `place` (where a folder drop goes) — plan's Shown had no way to express Recent/Applications targets — none
+Task 6: Ruling: content oval sized by the rings' inset (RING_STEP 8%/10% per ring) instead of the plan's extra max(0.55,1-0.14*depth) scale — the rings already shrink it; double shrinking wasted space — content slightly larger than the mockup
+Task 6: Ruling: entering a folder marks it seen (ends its own glow) — spec: opening ends the glow; entering is opening a folder — a new folder stops glowing once visited
+Task 6: Ruling: empty folder shows "Nothing here" — an empty oval looked broken — none
+Task 6: complete (commits 1887577..cc424c3, tests: cargo test --lib → test result: ok. 71 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s)
+Task 7: Ruling: drops shrink in 15 px steps (150 → 90) to fit before scrolling, plus a "Scroll for more" hint — first live shot showed 8 of 15 Home folders with no sign of the rest — none
+Task 7: Ruling: GL/EGL unsafe lives in src/render/ (mod.rs module-wide allow, gpu.rs two scoped allows) — per Global Constraints — none
+Task 7: verified offscreen in meniscus at scale 2: Home (15 drops + 3 beads, peeks, Recent/Downloads/Applications) and ~/safyre-os/docs/superpowers/specs (4 named rings). Clicks/zoom/open NOT verifiable offscreen — owner check.
+Task 7: complete (commits cc424c3..bf23294, tests: cargo test --lib → test result: ok. 78 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.13s)
+Final review: fresh reviewer (opus) — 0 critical, 4 important, 13 minor.
+Final: Ruling: regraded minor "Terminal=true/TryExec apps do nothing" to Important — owner's Applications shows every app, so dead beads are visible daily — fixed
+Final: Ruling: regraded minor "text cache thrash during zoom" to Important — stutters every navigation — fixed
+Final: fixed 2 s synchronous rescan — refresh_skips_relist_when_unchanged, walk_stops_after_budget, peek_names_folders_first_capped RED→GREEN, suite 88/88
+Final: fixed double-click falls two levels — enter_ignored_while_zooming RED→GREEN, suite 88/88
+Final: fixed apps glow after updates — first_run_nothing_glows, app_installed_later_is_new_and_updates_are_not RED→GREEN, suite 88/88
+Final: Ruling: GL drop order fixed by reordering Gpu fields without a failing test — needs a real GPU + window to observe; Rust field drop order is defined — cost if wrong: crash on close
+Final: fixed terminal/TryExec apps — tryexec_missing_skipped, terminal_apps_marked, terminal_app_runs_in_a_terminal RED→GREEN, suite 88/88
+Final: fixed zoom text cache thrash — labels_keep_their_size_while_zooming RED→GREEN, suite 88/88
+Final: minor (deferred): non-UTF-8 file names can't be opened (Spawn uses String)
+Final: minor (deferred): Exec \\ and \s escapes / embedded field codes (--file=%f) not handled
+Final: minor (deferred): label truncation by char count; CJK/emoji labels too wide, emoji show as boxes (Inter has none)
+Final: minor (deferred): Recent items glow from edit time, so busy projects glow constantly
+Final: minor (deferred): click index can go stale if a refresh lands in the same event batch
+Final: minor (deferred): opening marks seen even if the launch fails; no feedback
+Final: minor (deferred): launched apps share Files' process group (die with a terminal Files was started from)
+Final: minor (deferred): start path breaks rings when $HOME is a symlink (home not canonicalised)
+Final: minor (deferred): .expect on GL config panics instead of an error
+Final: minor (deferred): weak glows also wobble with the pulse (plan: only ≥0.67); halo 0.24 vs plan 0.16
+```
