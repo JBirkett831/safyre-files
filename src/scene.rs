@@ -1116,7 +1116,7 @@ fn open_with_list(
     modal: &mut Vec<(Area, Target)>,
 ) {
     let ui = |x, y, text: &str, max_w, grey| label(x, y, text, UI_SIZE, 1.0, max_w, grey, 1.0);
-    let offered = o.offered(state.apps.len());
+    let offered = o.offered(&state.apps);
     let first = o.first.min(offered.len().saturating_sub(1));
     let left = offered.len() - first.min(offered.len());
     // As many rows as fit (at least one).
@@ -2283,7 +2283,7 @@ mod tests {
             path: d.path().join("a.png"),
             name: "a.png".into(),
             mime: Some("image/png".into()),
-            suited: vec![3, 1],
+            suited: vec!["App 03.desktop".into(), "App 01.desktop".into()],
             all: false,
             first: 0,
             make_default: false,

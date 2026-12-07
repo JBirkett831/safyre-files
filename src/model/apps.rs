@@ -252,7 +252,7 @@ pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
     let uri = file_uri(file);
     let mut used = false;
     let mut args = Vec::new();
-    for arg in exec_words(exec) {
+    for (arg, quoted) in exec_words(exec) {
         let mut out = String::new();
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
@@ -264,11 +264,21 @@ pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
                 Some('%') => out.push('%'),
                 Some(code @ ('f' | 'F' | 'u' | 'U')) if !used => {
                     used = true;
-                    out.push_str(if matches!(code, 'f' | 'F') {
+                    let value = if matches!(code, 'f' | 'F') {
                         &path
                     } else {
                         &uri
-                    });
+                    };
+                    if !quoted || arg.len() == 2 {
+                        out.push_str(value);
+                    } else {
+                        // Inside a quoted argument (`sh -c "… %f"`, a
+                        // command line for a shell) it is quoted for a
+                        // shell, as GLib does: a name stays a name.
+                        out.push('\'');
+                        out.push_str(&value.replace('\'', "'\\''"));
+                        out.push('\'');
+                    }
                 }
                 // Other codes (and a second file code) are dropped.
                 _ => {}
@@ -305,18 +315,21 @@ pub fn file_uri(file: &Path) -> String {
 }
 
 /// An `Exec=` line split into arguments: double quotes group, and inside
-/// them a backslash escapes the next character.
-fn exec_words(exec: &str) -> Vec<String> {
+/// them a backslash escapes the next character. Each with whether any of
+/// it was quoted.
+fn exec_words(exec: &str) -> Vec<(String, bool)> {
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
     let mut in_arg = false;
+    let mut was_quoted = false;
     let mut chars = exec.chars();
     while let Some(c) = chars.next() {
         match c {
             '"' => {
                 quoted = !quoted;
                 in_arg = true;
+                was_quoted = true;
             }
             '\\' if quoted => {
                 if let Some(n) = chars.next() {
@@ -325,8 +338,9 @@ fn exec_words(exec: &str) -> Vec<String> {
             }
             c if c.is_whitespace() && !quoted => {
                 if in_arg {
-                    args.push(std::mem::take(&mut cur));
+                    args.push((std::mem::take(&mut cur), was_quoted));
                     in_arg = false;
+                    was_quoted = false;
                 }
             }
             c => {
@@ -336,7 +350,7 @@ fn exec_words(exec: &str) -> Vec<String> {
         }
     }
     if in_arg {
-        args.push(cur);
+        args.push((cur, was_quoted));
     }
     args
 }
@@ -344,7 +358,7 @@ fn exec_words(exec: &str) -> Vec<String> {
 /// The program and arguments for an `Exec=` line, with field codes
 /// (`%f`, `%u`, …) dropped and quoting undone. `None` if empty.
 pub fn exec_command(exec: &str) -> Option<(String, Vec<String>)> {
-    let args = exec_words(exec);
+    let args: Vec<String> = exec_words(exec).into_iter().map(|a| a.0).collect();
     // Field codes: a whole-argument code is dropped; "%%" is a percent.
     const CODES: &[&str] = &[
         "%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m",
@@ -746,5 +760,14 @@ mod tests {
             args,
             ["file:///h/%24%28rm%20-rf%20~%29%3B%20%22x%22%20%25f%0A.txt"]
         );
+    }
+
+    #[test]
+    fn exec_with_quotes_a_name_inside_a_longer_argument() {
+        // `sh -c "… %f"`: the name must stay a name to the shell.
+        let f = Path::new("/h/a$(touch x)'b.txt");
+        let (p, args) = exec_with("sh -c \"cd /opt && ./run %f\"", f).unwrap();
+        assert_eq!(p, "sh");
+        assert_eq!(args, ["-c", "cd /opt && ./run '/h/a$(touch x)'\\''b.txt'"]);
     }
 }

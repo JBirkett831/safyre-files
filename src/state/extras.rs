@@ -18,8 +18,9 @@ pub struct OpenWith {
     pub name: String,
     /// The file's type (None: not known, so it can't get a default).
     pub mime: Option<String>,
-    /// The apps that say they open it (indices into the app list).
-    pub suited: Vec<usize>,
+    /// The apps that say they open it (desktop ids: the app list can be
+    /// read again while this is open).
+    pub suited: Vec<String>,
     /// Every app is offered, not just the suited ones.
     pub all: bool,
     /// The first row shown (paging through a long list).
@@ -31,12 +32,15 @@ pub struct OpenWith {
 }
 
 impl OpenWith {
-    /// The apps offered, in order.
-    pub fn offered(&self, apps: usize) -> Vec<usize> {
+    /// The apps offered, in order (indices into `apps` as it is now).
+    pub fn offered(&self, apps: &[crate::model::apps::App]) -> Vec<usize> {
         if self.all {
-            (0..apps).collect()
+            (0..apps.len()).collect()
         } else {
-            self.suited.clone()
+            self.suited
+                .iter()
+                .filter_map(|id| apps.iter().position(|a| &a.id == id))
+                .collect()
         }
     }
 }
@@ -352,7 +356,6 @@ impl State {
     }
 
     pub(super) fn open_with(&mut self, w: With, now: SystemTime) -> Effect {
-        let n = self.apps.len();
         match w {
             With::Start => {
                 if !self.can_open_with() {
@@ -363,9 +366,14 @@ impl State {
                 let default = mime
                     .as_deref()
                     .and_then(|m| openwith::default_for(&self.mime_lists, m, &self.apps));
-                let suited = mime.as_deref().map_or_else(Vec::new, |m| {
-                    openwith::apps_for(&self.apps, &self.mime, m, default.as_deref())
-                });
+                let suited: Vec<String> = mime
+                    .as_deref()
+                    .map_or_else(Vec::new, |m| {
+                        openwith::apps_for(&self.apps, &self.mime, m, default.as_deref())
+                    })
+                    .into_iter()
+                    .map(|i| self.apps[i].id.clone())
+                    .collect();
                 self.bubble = None;
                 self.open_with = Some(OpenWith {
                     all: suited.is_empty(),
@@ -381,7 +389,7 @@ impl State {
             }
             With::More(shown) => {
                 if let Some(o) = &mut self.open_with {
-                    let len = o.offered(n).len();
+                    let len = o.offered(&self.apps).len();
                     o.first = if o.first + shown.max(1) >= len {
                         0
                     } else {
@@ -410,7 +418,7 @@ impl State {
                 let Some(o) = self.open_with.clone() else {
                     return Effect::None;
                 };
-                if !o.offered(n).contains(&i) {
+                if !o.offered(&self.apps).contains(&i) {
                     return Effect::None;
                 }
                 let app = self.apps[i].clone();
@@ -515,7 +523,7 @@ mod tests {
         let w = f.state.open_with.clone().unwrap();
         assert_eq!(w.mime.as_deref(), Some("image/png"));
         let names: Vec<_> = w
-            .offered(f.state.apps.len())
+            .offered(&f.state.apps)
             .iter()
             .map(|&i| f.state.apps[i].name.clone())
             .collect();
@@ -557,7 +565,7 @@ mod tests {
         f.state.on_action(Action::With(With::Start), now);
         let w = f.state.open_with.clone().unwrap();
         assert_eq!(w.default.as_deref(), Some("Image Viewer.desktop"));
-        assert_eq!(w.offered(4)[0], eog);
+        assert_eq!(w.offered(&f.state.apps)[0], eog);
     }
 
     #[test]
@@ -931,5 +939,35 @@ mod tests {
         let i = file_index(&mut f, "Firefox");
         assert_eq!(f.state.on_action(Action::Peek(Some(i)), now), Effect::None);
         assert!(f.state.peek.is_none());
+    }
+
+    #[test]
+    fn open_with_survives_the_app_list_changing() {
+        let mut f = with_fixture();
+        let now = SystemTime::now();
+        carry(&mut f, "cat pic.png", now);
+        f.state.on_action(Action::With(With::Start), now);
+        // An install finishing meanwhile reloads the apps: GIMP moves.
+        let gimp = f.state.apps.iter().position(|a| a.name == "GIMP").unwrap();
+        let moved = f.state.apps.remove(gimp);
+        f.state
+            .apps
+            .insert(0, crate::state::tests::app("Aardvark", "aardvark %f"));
+        f.state.apps.push(moved);
+        let offered = f.state.open_with.as_ref().unwrap().offered(&f.state.apps);
+        let names: Vec<_> = offered
+            .iter()
+            .map(|&i| f.state.apps[i].name.as_str())
+            .collect();
+        assert_eq!(names, ["GIMP", "Image Viewer"]);
+        let gimp = app_index(&f, "GIMP");
+        let e = f.state.on_action(Action::With(With::App(gimp)), now);
+        assert!(matches!(e, Effect::Spawn(p, _) if p == "gimp"));
+        // An app gone altogether is simply not offered.
+        carry(&mut f, "cat pic.png", now);
+        f.state.on_action(Action::With(With::Start), now);
+        f.state.apps.retain(|a| a.name != "GIMP");
+        let offered = f.state.open_with.as_ref().unwrap().offered(&f.state.apps);
+        assert_eq!(offered.len(), 1);
     }
 }
