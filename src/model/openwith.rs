@@ -134,6 +134,9 @@ pub fn set_default(file: &Path, mime: &str, id: &str) -> std::io::Result<()> {
             "not a file type and app",
         ));
     }
+    // A linked file (dotfiles kept elsewhere) is written where it lives.
+    let real = std::fs::canonicalize(file);
+    let file = real.as_deref().unwrap_or(file);
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -335,5 +338,27 @@ mod tests {
         );
         assert_eq!(l[1], user_list(Path::new("/h")));
         assert!(l.contains(&PathBuf::from("/usr/share/applications/mimeapps.list")));
+    }
+
+    #[test]
+    fn set_default_writes_through_a_link() {
+        // Dotfiles kept elsewhere and linked in stay linked.
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("dotfiles/mimeapps.list");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, "[Default Applications]\n").unwrap();
+        let link = d.path().join("mimeapps.list");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        set_default(&link, "image/png", "gimp.desktop").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(&real).unwrap(),
+            "[Default Applications]\nimage/png=gimp.desktop;\n"
+        );
     }
 }

@@ -17,6 +17,14 @@ Design: `docs/` in safyre-os, `specs/2026-12-07-safyre-files-design.md`.
 - double-click a bead (or Enter on it): open it
 - Backspace / Esc: one folder out; Ctrl+H: show hidden files
 - scroll: more of a big folder
+- type anywhere: search. Drops whose names match light up (and, softer,
+  drops holding a match somewhere inside); a list shows where they are.
+  Enter (or a click on one) flies there; arrows choose; Esc ends it
+- Space on a bead: Peek, a quick look at a picture (PNG, JPEG, SVG), a
+  PDF's first page (drawn by `pdftoppm`) or the start of a text file,
+  without opening an app; Space, Esc or a click closes it
+- carry one file: Peek, or Open with… (the apps for its type; "Always use
+  it" makes the choice the default in `~/.config/mimeapps.list`)
 
 ## The picker
 
@@ -27,7 +35,8 @@ by D-Bus from `data/org.freedesktop.impl.portal.desktop.safyre.service`;
 `data/safyre.portal` tells xdg-desktop-portal about it). Each request opens a
 picker drop (`safyre-files --pick`, request on stdin, answer on stdout).
 Open and Choose folder start on Recent; Save starts in Downloads, or in
-`~/Applications` for installers, with the name ready to type.
+`~/Applications` for installers, with the name ready to type. In Open and
+Choose folder, typing searches and Space peeks, as in the window.
 
 ## Applications
 
@@ -52,4 +61,5 @@ installs them.
     cargo build --release
 
 Needs a Wayland session with OpenGL ES 3, and the Inter font
-(`rsms-inter-fonts`) for its names. MIT licensed.
+(`rsms-inter-fonts`) for its names, and `pdftoppm` (poppler-utils) to
+peek at PDFs. MIT licensed.
