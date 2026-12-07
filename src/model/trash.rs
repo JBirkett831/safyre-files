@@ -77,6 +77,7 @@ impl Trash {
         &self,
         p: &Path,
         now: SystemTime,
+        stop: &ops::Stop,
         progress: &mut dyn FnMut(u64),
     ) -> io::Result<PathBuf> {
         use std::os::unix::fs::DirBuilderExt;
@@ -96,16 +97,8 @@ impl Trash {
             encode(from.as_os_str()),
             format_date(now)
         );
-        let (stem, ext) = split_ext(name);
         for n in 1.. {
-            let candidate = if n == 1 {
-                name.to_os_string()
-            } else {
-                let mut v = stem.to_vec();
-                v.extend_from_slice(format!(".{n}").as_bytes());
-                v.extend_from_slice(ext);
-                OsString::from_vec(v)
-            };
+            let candidate = trash_name(name, n);
             let info = self.info_of_name(&candidate);
             let mut file = match fs::File::options().write(true).create_new(true).open(&info) {
                 Ok(f) => f,
@@ -117,7 +110,7 @@ impl Trash {
                 use std::io::Write;
                 file.write_all(text.as_bytes())
                     .and_then(|()| file.sync_all())
-                    .and_then(|()| ops::move_to(p, &target, false, progress))
+                    .and_then(|()| ops::move_to(p, &target, false, stop, progress))
             };
             match moved {
                 Ok(()) => return Ok(target),
@@ -214,6 +207,35 @@ impl Trash {
         }
         gone
     }
+}
+
+/// The `n`th name to try for `name` in the Trash: `a.txt`, `a.2.txt`, …,
+/// shortened (on a character boundary) so `NAME.trashinfo` fits in 255
+/// bytes.
+fn trash_name(name: &OsStr, n: u32) -> OsString {
+    const MAX: usize = 255 - ".trashinfo".len();
+    let (stem, ext) = split_ext(name);
+    let (stem, ext) = if ext.len() > 16 {
+        (name.as_bytes(), &[][..])
+    } else {
+        (stem, ext)
+    };
+    let suffix = if n == 1 {
+        String::new()
+    } else {
+        format!(".{n}")
+    };
+    let room = MAX - ext.len() - suffix.len();
+    let mut cut = stem.len().min(room);
+    if let Ok(text) = std::str::from_utf8(stem) {
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+    }
+    let mut v = stem[..cut].to_vec();
+    v.extend_from_slice(suffix.as_bytes());
+    v.extend_from_slice(ext);
+    OsString::from_vec(v)
 }
 
 /// `a.txt` → (`a`, `.txt`); dot files and names without a dot have no ext.
@@ -328,6 +350,7 @@ fn parse_date(s: &str) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ops::Stop;
 
     fn none(_: u64) {}
 
@@ -343,7 +366,7 @@ mod tests {
         let f = d.path().join("notes.txt");
         fs::write(&f, "n").unwrap();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_765_100_000);
-        let at = t.put(&f, now, &mut none).unwrap();
+        let at = t.put(&f, now, &Stop::default(), &mut none).unwrap();
         assert!(!f.exists());
         assert_eq!(at, t.files().join("notes.txt"));
         assert_eq!(fs::read_to_string(&at).unwrap(), "n");
@@ -371,6 +394,7 @@ mod tests {
             t.put(
                 &d.path().join(sub).join("a.txt"),
                 SystemTime::now(),
+                &Stop::default(),
                 &mut none,
             )
             .unwrap();
@@ -392,7 +416,9 @@ mod tests {
         let name = OsString::from_vec(b"odd 100% #1 \xff.txt".to_vec());
         let f = d.path().join(&name);
         fs::write(&f, "o").unwrap();
-        let at = t.put(&f, SystemTime::now(), &mut none).unwrap();
+        let at = t
+            .put(&f, SystemTime::now(), &Stop::default(), &mut none)
+            .unwrap();
         let info = fs::read(t.info_dir().join({
             let mut n = name.clone();
             n.push(".trashinfo");
@@ -412,8 +438,13 @@ mod tests {
         for (i, n) in ["old.txt", "new.txt"].iter().enumerate() {
             let f = d.path().join(n);
             fs::write(&f, "").unwrap();
-            t.put(&f, t0 + Duration::from_secs(i as u64 * 60), &mut none)
-                .unwrap();
+            t.put(
+                &f,
+                t0 + Duration::from_secs(i as u64 * 60),
+                &Stop::default(),
+                &mut none,
+            )
+            .unwrap();
         }
         // Something in files/ with no info at all still shows.
         fs::write(t.files().join("stray"), "").unwrap();
@@ -432,7 +463,8 @@ mod tests {
             let f = d.path().join(n);
             fs::create_dir(&f).unwrap();
             fs::write(f.join("inside"), "").unwrap();
-            t.put(&f, now - day * age, &mut none).unwrap();
+            t.put(&f, now - day * age, &Stop::default(), &mut none)
+                .unwrap();
         }
         fs::write(t.files().join("stray"), "").unwrap();
         assert_eq!(t.purge(now), 1);
@@ -446,7 +478,10 @@ mod tests {
     fn failed_put_leaves_no_info() {
         let (d, t) = setup();
         let missing = d.path().join("missing");
-        assert!(t.put(&missing, SystemTime::now(), &mut none).is_err());
+        assert!(
+            t.put(&missing, SystemTime::now(), &Stop::default(), &mut none)
+                .is_err()
+        );
         assert_eq!(
             fs::read_dir(t.info_dir()).map(|r| r.count()).unwrap_or(0),
             0
@@ -458,7 +493,9 @@ mod tests {
         let (d, t) = setup();
         let f = d.path().join("f");
         fs::write(&f, "").unwrap();
-        let at = t.put(&f, SystemTime::now(), &mut none).unwrap();
+        let at = t
+            .put(&f, SystemTime::now(), &Stop::default(), &mut none)
+            .unwrap();
         fs::remove_file(&at).unwrap();
         t.forget(&at);
         assert!(!t.info_dir().join("f.trashinfo").exists());
@@ -486,12 +523,30 @@ mod tests {
         let (d, t) = setup();
         let f = d.path().join("keep");
         fs::write(&f, "").unwrap();
-        t.put(&f, SystemTime::now(), &mut none).unwrap();
+        t.put(&f, SystemTime::now(), &Stop::default(), &mut none)
+            .unwrap();
         let old = "[Trash Info]\nPath=/x\nDeletionDate=2000-01-01T00:00:00\n";
         fs::write(t.info_dir().join("...trashinfo"), old).unwrap();
         fs::write(t.info_dir().join("..trashinfo"), old).unwrap();
         t.purge(SystemTime::now());
         assert!(t.files().join("keep").exists());
         assert!(t.info_dir().join("keep.trashinfo").exists());
+    }
+
+    #[test]
+    fn long_names_trashed_twice() {
+        let (d, t) = setup();
+        let name = "é".repeat(125) + ".txt"; // 254 bytes: NAME.trashinfo is too long
+        for sub in ["x", "y"] {
+            let f = d.path().join(sub).join(&name);
+            fs::create_dir_all(f.parent().unwrap()).unwrap();
+            fs::write(&f, sub).unwrap();
+            let at = t
+                .put(&f, SystemTime::now(), &Stop::default(), &mut none)
+                .unwrap();
+            assert_eq!(t.trashed(&at).unwrap().name, name);
+            assert!(std::str::from_utf8(at.file_name().unwrap().as_bytes()).is_ok());
+        }
+        assert_eq!(t.list().len(), 2);
     }
 }

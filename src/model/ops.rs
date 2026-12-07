@@ -43,81 +43,196 @@ fn is_cross_device(e: &io::Error) -> bool {
     e.raw_os_error() == Some(rustix::io::Errno::XDEV.raw_os_error())
 }
 
+/// Asks a running job to stop at the next chunk (the window is closing).
+#[derive(Debug, Clone, Default)]
+pub struct Stop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Stop {
+    pub fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.is_set() {
+            Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl PartialEq for Stop {
+    fn eq(&self, _: &Stop) -> bool {
+        true
+    }
+}
+
+/// What a copy took from the original: each entry as it was when copied,
+/// folders before what is in them.
+type Copied = Vec<(PathBuf, fs::Metadata)>;
+
 /// Move `from` to `to` (which must not exist). Across filesystems, or with
-/// `force_copy`, copy then remove the original; `progress` gets bytes copied.
+/// `force_copy`, copy, then remove from the original only what was copied
+/// and hasn't changed since; `progress` gets bytes copied.
 pub fn move_to(
     from: &Path,
     to: &Path,
     force_copy: bool,
+    stop: &Stop,
     progress: &mut dyn FnMut(u64),
 ) -> io::Result<()> {
+    stop.check()?;
     if !force_copy {
         match rename_noreplace(from, to) {
             Err(e) if is_cross_device(&e) => {}
             r => return r,
         }
     }
-    copy_to(from, to, progress)?;
+    let copied = copy_into(from, to, stop, progress)?;
     // The copy must be on disk before the original goes.
     if let Some(dir) = to.parent()
         && let Ok(f) = fs::File::open(dir)
     {
         rustix::fs::syncfs(&f)?;
     }
-    remove_tree(from)
-        .map_err(|e| io::Error::other(format!("copied it, but couldn't remove the original: {e}")))
+    remove_copied(&copied)
+}
+
+/// Remove what `copied` lists, children first: files only if unchanged
+/// since they were copied, folders only if empty. Anything else stays.
+fn remove_copied(copied: &Copied) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let mut kept = 0;
+    for (p, was) in copied.iter().rev() {
+        let now = match fs::symlink_metadata(p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                kept += 1;
+                continue;
+            }
+        };
+        let gone = if was.is_dir() {
+            now.is_dir() && fs::remove_dir(p).is_ok()
+        } else {
+            let same = now.file_type() == was.file_type()
+                && now.ino() == was.ino()
+                && now.len() == was.len()
+                && now.mtime() == was.mtime()
+                && now.mtime_nsec() == was.mtime_nsec();
+            same && fs::remove_file(p).is_ok()
+        };
+        if !gone {
+            kept += 1;
+        }
+    }
+    if kept > 0 {
+        return Err(io::Error::other(format!(
+            "copied it, but kept {kept} thing{} in the original that changed while copying or couldn't be removed",
+            if kept == 1 { "" } else { "s" }
+        )));
+    }
+    Ok(())
 }
 
 /// Copy `from` (a file, folder or link; links are copied as links) to `to`,
 /// which must not exist. Built under a hidden partial name, renamed into
 /// place when complete; the partial is removed if anything fails.
-pub fn copy_to(from: &Path, to: &Path, progress: &mut dyn FnMut(u64)) -> io::Result<()> {
+pub fn copy_to(
+    from: &Path,
+    to: &Path,
+    stop: &Stop,
+    progress: &mut dyn FnMut(u64),
+) -> io::Result<()> {
+    copy_into(from, to, stop, progress).map(|_| ())
+}
+
+fn copy_into(
+    from: &Path,
+    to: &Path,
+    stop: &Stop,
+    progress: &mut dyn FnMut(u64),
+) -> io::Result<Copied> {
+    use std::os::unix::fs::MetadataExt;
     if fs::symlink_metadata(to).is_ok() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
+    let dev = fs::symlink_metadata(from)?.dev();
     let partial = partial_name(to);
     let mut created = false;
-    let r = copy_tree(from, &partial, progress, &mut created)
-        .and_then(|()| rename_noreplace(&partial, to));
+    let mut copied = Vec::new();
+    let r = copy_tree(
+        from,
+        &partial,
+        dev,
+        stop,
+        progress,
+        &mut created,
+        &mut copied,
+    )
+    .and_then(|()| rename_noreplace(&partial, to));
     if r.is_err() && created {
         let _ = remove_ours(&partial);
     }
-    r
+    r.map(|()| copied)
 }
 
-/// A hidden name next to `to` that doesn't exist yet.
+/// Partial copies are called this, plus a number.
+pub const PARTIAL: &str = ".safyre-partial-";
+
+/// A short hidden name next to `to` that doesn't exist yet.
 fn partial_name(to: &Path) -> PathBuf {
     let dir = to.parent().unwrap_or(Path::new("."));
-    let name = to.file_name().unwrap_or_default().to_string_lossy();
     (0..)
-        .map(|n| dir.join(format!(".{name}.safyre-partial{n}")))
+        .map(|n| dir.join(format!("{PARTIAL}{n}")))
         .find(|p| fs::symlink_metadata(p).is_err())
         .expect("some number is free")
 }
 
 /// Copy one thing; `created` turns true once `to` itself exists (so it is
-/// ours to clean up).
+/// ours to clean up); each entry copied is added to `copied`.
 fn copy_tree(
     from: &Path,
     to: &Path,
+    dev: u64,
+    stop: &Stop,
     progress: &mut dyn FnMut(u64),
     created: &mut bool,
+    copied: &mut Copied,
 ) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    stop.check()?;
     let meta = fs::symlink_metadata(from)?;
     let kind = meta.file_type();
+    let name = || from.file_name().unwrap_or_default().to_string_lossy();
+    if meta.dev() != dev {
+        return Err(io::Error::other(format!(
+            "{} is another drive inside it",
+            name()
+        )));
+    }
     if kind.is_symlink() {
         std::os::unix::fs::symlink(fs::read_link(from)?, to)?;
         *created = true;
+        copied.push((from.to_path_buf(), meta));
     } else if kind.is_dir() {
         fs::create_dir(to)?;
         *created = true;
+        copied.push((from.to_path_buf(), meta.clone()));
         for entry in fs::read_dir(from)? {
             let entry = entry?;
             copy_tree(
                 &entry.path(),
                 &to.join(entry.file_name()),
+                dev,
+                stop,
                 progress,
                 &mut false,
+                copied,
             )?;
         }
         let _ = fs::File::open(to).and_then(|f| f.set_modified(meta.modified()?));
@@ -129,6 +244,7 @@ fn copy_tree(
         *created = true;
         let mut buf = vec![0u8; 1 << 20];
         loop {
+            stop.check()?;
             let n = match src.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -140,10 +256,11 @@ fn copy_tree(
         }
         dst.set_permissions(meta.permissions())?;
         dst.set_modified(meta.modified()?)?;
+        copied.push((from.to_path_buf(), meta));
     } else {
         return Err(io::Error::other(format!(
             "{} isn't a file or a folder",
-            from.file_name().unwrap_or_default().to_string_lossy()
+            name()
         )));
     }
     Ok(())
@@ -287,6 +404,7 @@ pub struct Job {
     pub force_copy: bool,
     /// Make each item's folder if it is missing (putting things back).
     pub make_parents: bool,
+    pub stop: Stop,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -440,7 +558,7 @@ pub fn run(job: &Job, progress: &mut dyn FnMut(f32)) -> Outcome {
 fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<PathBuf>> {
     let now = std::time::SystemTime::now();
     if job.mode == Mode::Trash {
-        return job.trash.put(&item.src, now, bytes).map(Some);
+        return job.trash.put(&item.src, now, &job.stop, bytes).map(Some);
     }
     if job.make_parents {
         fs::create_dir_all(&item.dir)?;
@@ -473,16 +591,16 @@ fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<
                         shown(&item.name)
                     )));
                 }
-                job.trash.put(&target, now, &mut |_| {})?;
+                job.trash.put(&target, now, &job.stop, &mut |_| {})?;
             }
         }
     }
     match job.mode {
         Mode::Move => {
-            move_to(&item.src, &target, job.force_copy, bytes)?;
+            move_to(&item.src, &target, job.force_copy, &job.stop, bytes)?;
             job.trash.forget(&item.src);
         }
-        Mode::Copy => copy_to(&item.src, &target, bytes)?,
+        Mode::Copy => copy_to(&item.src, &target, &job.stop, bytes)?,
         Mode::Trash => unreachable!(),
     }
     Ok(Some(target))
@@ -539,7 +657,7 @@ pub(crate) mod tests {
         let ino = fs::metadata(a.join("b/c.txt")).unwrap().ino();
         fs::create_dir(d.path().join("dest")).unwrap();
         let to = d.path().join("dest/a");
-        move_to(&a, &to, false, &mut none).unwrap();
+        move_to(&a, &to, false, &Stop::default(), &mut none).unwrap();
         assert!(!a.exists());
         // Same inode: renamed, not copied.
         assert_eq!(fs::metadata(to.join("b/c.txt")).unwrap().ino(), ino);
@@ -559,7 +677,7 @@ pub(crate) mod tests {
         fs::create_dir(d.path().join("dest")).unwrap();
         let to = d.path().join("dest/a");
         let mut bytes = 0;
-        move_to(&a, &to, true, &mut |n| bytes += n).unwrap();
+        move_to(&a, &to, true, &Stop::default(), &mut |n| bytes += n).unwrap();
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(to.join("b/c.txt")).unwrap(), "deep");
         assert_eq!(fs::read_link(to.join("link")).unwrap(), Path::new("b"));
@@ -578,13 +696,15 @@ pub(crate) mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = tree(d.path());
         let to = d.path().join("a copy");
-        copy_to(&a, &to, &mut none).unwrap();
+        copy_to(&a, &to, &Stop::default(), &mut none).unwrap();
         assert_eq!(fs::read_to_string(a.join("top.txt")).unwrap(), "top");
         assert_eq!(fs::read_to_string(to.join("top.txt")).unwrap(), "top");
         assert!(fs::symlink_metadata(to.join("link")).unwrap().is_symlink());
         // Never onto something that exists.
         assert_eq!(
-            copy_to(&a, &to, &mut none).unwrap_err().kind(),
+            copy_to(&a, &to, &Stop::default(), &mut none)
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::AlreadyExists
         );
     }
@@ -603,7 +723,7 @@ pub(crate) mod tests {
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         fs::create_dir(d.path().join("dest")).unwrap();
         let to = d.path().join("dest/a");
-        let r = move_to(&a, &to, true, &mut none);
+        let r = move_to(&a, &to, true, &Stop::default(), &mut none);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(r.is_err());
         assert_eq!(fs::read_dir(d.path().join("dest")).unwrap().count(), 0);
@@ -625,7 +745,7 @@ pub(crate) mod tests {
         fs::set_permissions(a.join("z-unreadable"), fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(a.join("inner"), fs::Permissions::from_mode(0o555)).unwrap();
         let to = d.path().join("copy");
-        let r = copy_to(&a, &to, &mut none);
+        let r = copy_to(&a, &to, &Stop::default(), &mut none);
         fs::set_permissions(a.join("inner"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(a.join("z-unreadable"), fs::Permissions::from_mode(0o644)).unwrap();
         assert!(r.is_err());
@@ -692,7 +812,7 @@ pub(crate) mod tests {
         }
         let a = tree(a_dir.path());
         let to = b_dir.path().join("a");
-        move_to(&a, &to, false, &mut none).unwrap();
+        move_to(&a, &to, false, &Stop::default(), &mut none).unwrap();
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(to.join("b/c.txt")).unwrap(), "deep");
     }
@@ -729,6 +849,7 @@ pub(crate) mod tests {
                 trash: self.trash.clone(),
                 force_copy: false,
                 make_parents: false,
+                stop: Stop::default(),
             }
         }
     }
@@ -944,7 +1065,12 @@ pub(crate) mod tests {
         let a = w.file("from/a", "a");
         let at = w
             .trash
-            .put(&a, std::time::SystemTime::now(), &mut none)
+            .put(
+                &a,
+                std::time::SystemTime::now(),
+                &Stop::default(),
+                &mut none,
+            )
             .unwrap();
         let out = go(&w.job(Mode::Move, vec![Item::new(at, w.p("to"))]));
         assert_eq!(out.error, None);
@@ -976,7 +1102,12 @@ pub(crate) mod tests {
         let a = w.file("from/gone/a", "a");
         let at = w
             .trash
-            .put(&a, std::time::SystemTime::now(), &mut none)
+            .put(
+                &a,
+                std::time::SystemTime::now(),
+                &Stop::default(),
+                &mut none,
+            )
             .unwrap();
         fs::remove_dir(w.p("from/gone")).unwrap();
         let mut job = w.job(Mode::Move, vec![Item::new(at, w.p("from/gone"))]);
@@ -992,7 +1123,12 @@ pub(crate) mod tests {
         let a = w.file("from/a", "a");
         let at = w
             .trash
-            .put(&a, std::time::SystemTime::now(), &mut none)
+            .put(
+                &a,
+                std::time::SystemTime::now(),
+                &Stop::default(),
+                &mut none,
+            )
             .unwrap();
         let out = go(&w.job(Mode::Trash, vec![Item::new(at.clone(), PathBuf::new())]));
         assert!(out.error.is_some());
@@ -1008,5 +1144,106 @@ pub(crate) mod tests {
         assert!(check(&job).is_err());
         assert!(go(&job).error.is_some());
         assert!(a.exists());
+    }
+
+    // ---- review: removing only what was copied, stopping, long names ----
+
+    #[test]
+    fn cross_device_move_keeps_what_arrived_while_copying() {
+        let d = tempfile::tempdir().unwrap();
+        let a = tree(d.path());
+        fs::create_dir(d.path().join("dest")).unwrap();
+        let to = d.path().join("dest/a");
+        let late = a.join("late.txt");
+        let mut first = true;
+        let r = move_to(&a, &to, true, &Stop::default(), &mut |_| {
+            if first {
+                first = false;
+                fs::write(&late, "arrived meanwhile").unwrap();
+            }
+        });
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("copied"), "{e}");
+        assert_eq!(read_s(&late), "arrived meanwhile");
+        // What was copied is gone from the original, and whole in the copy.
+        assert!(!a.join("top.txt").exists());
+        assert_eq!(read_s(&to.join("b/c.txt")), "deep");
+    }
+
+    fn read_s(p: &Path) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn cross_device_move_keeps_a_file_that_changed_while_copying() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        fs::create_dir(&a).unwrap();
+        let big = a.join("big");
+        fs::write(&big, vec![b'x'; 3 << 20]).unwrap();
+        fs::create_dir(d.path().join("dest")).unwrap();
+        let mut grew = false;
+        let r = move_to(
+            &a,
+            &d.path().join("dest/a"),
+            true,
+            &Stop::default(),
+            &mut |_| {
+                if !grew {
+                    grew = true;
+                    let mut f = fs::File::options().append(true).open(&big).unwrap();
+                    f.write_all(b"more").unwrap();
+                    f.set_modified(SystemTime::now() + Duration::from_secs(5))
+                        .unwrap();
+                }
+            },
+        );
+        assert!(r.is_err());
+        assert!(big.exists(), "changed while copying: kept");
+    }
+
+    #[test]
+    fn stop_leaves_original_and_no_partial() {
+        let d = tempfile::tempdir().unwrap();
+        let a = tree(d.path());
+        fs::write(a.join("big"), vec![b'x'; 3 << 20]).unwrap();
+        fs::create_dir(d.path().join("dest")).unwrap();
+        let stop = Stop::default();
+        let s2 = stop.clone();
+        let r = move_to(&a, &d.path().join("dest/a"), true, &stop, &mut |_| s2.set());
+        assert!(r.is_err());
+        assert_eq!(fs::read_dir(d.path().join("dest")).unwrap().count(), 0);
+        assert_eq!(read_s(&a.join("b/c.txt")), "deep");
+        let stop = Stop::default();
+        stop.set();
+        assert!(copy_to(&a, &d.path().join("dest/a"), &stop, &mut none).is_err());
+        assert_eq!(fs::read_dir(d.path().join("dest")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn long_names_copy_and_move() {
+        let d = tempfile::tempdir().unwrap();
+        let name = "é".repeat(125) + ".txt"; // 254 bytes
+        let f = d.path().join(&name);
+        fs::write(&f, "long").unwrap();
+        fs::create_dir(d.path().join("dest")).unwrap();
+        copy_to(
+            &f,
+            &d.path().join("dest").join(&name),
+            &Stop::default(),
+            &mut none,
+        )
+        .unwrap();
+        fs::remove_file(d.path().join("dest").join(&name)).unwrap();
+        move_to(
+            &f,
+            &d.path().join("dest").join(&name),
+            true,
+            &Stop::default(),
+            &mut none,
+        )
+        .unwrap();
+        assert_eq!(read_s(&d.path().join("dest").join(&name)), "long");
     }
 }

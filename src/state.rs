@@ -883,6 +883,7 @@ impl State {
             trash: self.trash.clone(),
             force_copy: false,
             make_parents: false,
+            stop: crate::model::ops::Stop::default(),
         };
         if let Err(why) = ops::check(&job) {
             return self.say(&why);
@@ -1108,6 +1109,7 @@ impl State {
             trash: self.trash.clone(),
             force_copy: false,
             make_parents: true,
+            stop: crate::model::ops::Stop::default(),
         };
         self.ask_or_run(job, picked)
     }

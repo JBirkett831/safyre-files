@@ -105,6 +105,7 @@ mod tests {
             trash: Trash::new(d.path().join("Trash")),
             force_copy: false,
             make_parents: false,
+            stop: crate::model::ops::Stop::default(),
         });
         let mut done = None;
         while done.is_none() {
