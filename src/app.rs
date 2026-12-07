@@ -340,18 +340,39 @@ impl App {
             .as_ref()
             .filter(|_| self.state.typing.is_none())
         {
-            // Save: the keyboard is in the name field.
+            // Save: the keyboard is in the name field. Elsewhere typing
+            // searches and Space peeks.
             let save = p.kind() == Kind::Save;
             let asking = p.overwrite.is_some();
+            let searching = self.state.search.is_some();
+            if self.state.peek.is_some() {
+                if let Key::Named(NamedKey::Escape | NamedKey::Space | NamedKey::Enter) =
+                    &event.logical_key
+                {
+                    self.act(Action::Peek(None));
+                }
+                return;
+            }
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => self.act(Action::Escape),
                 Key::Named(NamedKey::Enter) => self.act(Action::Confirm),
                 Key::Named(NamedKey::Backspace) if save && !asking => self.act(Action::Erase),
+                Key::Named(NamedKey::Backspace) if searching => self.act(Action::Erase),
                 Key::Named(NamedKey::Backspace) if !save => self.act(Action::Up),
+                Key::Named(NamedKey::ArrowDown | NamedKey::Tab) if searching => {
+                    self.act(Action::Next(1))
+                }
+                Key::Named(NamedKey::ArrowUp) if searching => self.act(Action::Next(-1)),
+                Key::Named(NamedKey::Space) if !save && !searching => {
+                    if let Target::File(i) = scene::hit(&self.scene, self.pointer.0, self.pointer.1)
+                    {
+                        self.act(Action::Peek(Some(i)));
+                    }
+                }
                 Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => {
                     self.act(Action::ToggleHidden)
                 }
-                _ if save && !ctrl && !asking => {
+                _ if !ctrl && !asking => {
                     if let Some(text) = &event.text
                         && !text.chars().any(char::is_control)
                     {

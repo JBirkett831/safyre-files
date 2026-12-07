@@ -203,6 +203,17 @@ impl State {
         {
             return None;
         }
+        // Peek is on top while open; search keeps its keys (Enter flies,
+        // Esc ends it). Plain typing searches, except in Save, where it is
+        // the name.
+        if self.peek.is_some()
+            || matches!(a, Action::Peek(_) | Action::Next(_) | Action::Fly(_))
+            || (kind != Kind::Save && matches!(a, Action::Type(_)))
+            || (self.search.is_some()
+                && matches!(a, Action::Confirm | Action::Escape | Action::Erase))
+        {
+            return None;
+        }
         // While asking about replacing, only the answer counts.
         if self.picker.as_ref()?.overwrite.is_some() {
             return Some(match a {
@@ -993,5 +1004,68 @@ mod tests {
         act(&mut f, Action::PickFile(i));
         act(&mut f, Action::Confirm);
         assert!(f.state.seen.get(&p).is_some());
+    }
+
+    /// Type `text` into the picker, handing over the index it asks for.
+    fn type_in(f: &mut Fx, text: &str) {
+        for c in text.chars() {
+            if let Effect::Index { roots, hidden } = act(f, Action::Type(c.to_string())) {
+                let entries = crate::model::search::index(&roots, hidden, 1000);
+                f.state.on_report(
+                    crate::worker::Report::Indexed {
+                        roots,
+                        hidden,
+                        entries: std::sync::Arc::new(entries),
+                    },
+                    now(),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn folder_picker_search_flies_and_esc_only_ends_it() {
+        let mut f = fx(pick(Kind::Folder));
+        type_in(&mut f, "scho");
+        assert_eq!(f.state.search.as_ref().unwrap().hits[0].name, "School");
+        // Esc ends the search, not the picker.
+        assert_eq!(act(&mut f, Action::Escape), Effect::Redraw);
+        assert!(f.state.search.is_none());
+        type_in(&mut f, "scho");
+        act(&mut f, Action::Erase);
+        assert_eq!(f.state.search.as_ref().unwrap().query, "sch");
+        // Enter flies there; a second Enter chooses it.
+        assert_eq!(act(&mut f, Action::Confirm), Effect::Redraw);
+        let school = f.home.path().join("Documents/School");
+        assert_eq!(f.state.location.current(), &Place::Folder(school.clone()));
+        assert!(matches!(
+            act(&mut f, Action::Confirm),
+            Effect::Finish(Answer::Chosen { paths, .. }) if paths == [school]
+        ));
+    }
+
+    #[test]
+    fn open_picker_peeks_and_save_picker_types_the_name() {
+        let mut f = fx(pick(Kind::Open));
+        act(&mut f, Action::Next(0));
+        let path = f.home.path().join("Documents/notes.txt");
+        type_in(&mut f, "notes");
+        act(&mut f, Action::Confirm);
+        assert_eq!(f.state.found, Some(path.clone()));
+        let i = f
+            .state
+            .contents(now())
+            .files
+            .iter()
+            .position(|s| s.name == "notes.txt")
+            .unwrap();
+        assert_eq!(act(&mut f, Action::Peek(Some(i))), Effect::Peek(path));
+        // Esc closes the peek, not the picker.
+        assert_eq!(act(&mut f, Action::Escape), Effect::Redraw);
+        assert!(f.state.peek.is_none());
+        let mut f = fx(pick(Kind::Save));
+        act(&mut f, Action::Type("x".into()));
+        assert!(f.state.search.is_none());
+        assert!(f.state.picker.as_ref().unwrap().name.ends_with('x'));
     }
 }
