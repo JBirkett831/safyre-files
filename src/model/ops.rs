@@ -25,12 +25,26 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         // The filesystem can't refuse for us: look first.
         Err(e) if e == Errno::NOSYS || (e == Errno::INVAL && !is_inside_rename(from, to)) => {
-            if fs::symlink_metadata(to).is_ok() {
-                return Err(io::ErrorKind::AlreadyExists.into());
-            }
-            fs::rename(from, to)
+            rename_checked(from, to)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Without RENAME_NOREPLACE: claim `to` first in a way that fails if it
+/// exists — a hard link for files and links, an empty folder (renamed over)
+/// for folders — so nothing there is ever replaced.
+pub(crate) fn rename_checked(from: &Path, to: &Path) -> io::Result<()> {
+    if fs::symlink_metadata(from)?.is_dir() {
+        fs::create_dir(to)?;
+        fs::rename(from, to).inspect_err(|_| {
+            let _ = fs::remove_dir(to);
+        })
+    } else {
+        fs::hard_link(from, to)?;
+        fs::remove_file(from).inspect_err(|_| {
+            let _ = fs::remove_file(to);
+        })
     }
 }
 
@@ -439,9 +453,34 @@ fn shown(p: &OsStr) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// Whether `target` is the very entry `src` (not just another hard link to
+/// the same file).
+fn is_itself(src: &Path, target: &Path) -> bool {
+    let parent = |p: &Path| p.parent().map(Path::to_path_buf).unwrap_or_default();
+    src.file_name() == target.file_name()
+        && same_file(src, target)
+        && fs::metadata(parent(src))
+            .ok()
+            .zip(fs::metadata(parent(target)).ok())
+            .is_some_and(|(a, b)| {
+                use std::os::unix::fs::MetadataExt;
+                a.dev() == b.dev() && a.ino() == b.ino()
+            })
+}
+
+/// An item whose target is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Clashing {
+    pub item: usize,
+    /// Taken by another item of the same job (two `notes.txt` carried from
+    /// different folders): Replace would throw away the user's own just
+    /// placed file, so only Keep both or Skip.
+    pub among: bool,
+}
+
 /// The items whose target is taken: something is there already (other
 /// than the item itself, when moving), or an earlier item goes there.
-pub fn plan_clashes(mode: Mode, items: &[Item]) -> Vec<usize> {
+pub fn plan_clashes(mode: Mode, items: &[Item]) -> Vec<Clashing> {
     if mode == Mode::Trash {
         return Vec::new();
     }
@@ -449,13 +488,26 @@ pub fn plan_clashes(mode: Mode, items: &[Item]) -> Vec<usize> {
     let mut clashes = Vec::new();
     for (i, item) in items.iter().enumerate() {
         let target = item.target();
-        let there = exists(&target) && !(mode == Mode::Move && same_file(&item.src, &target));
-        if there || taken.contains(&target) {
-            clashes.push(i);
+        let among = taken.contains(&target);
+        let there = exists(&target) && !(mode == Mode::Move && is_itself(&item.src, &target));
+        if there || among {
+            clashes.push(Clashing { item: i, among });
         }
         taken.push(target);
     }
     clashes
+}
+
+/// Whether `dir`, or any folder it is in, is `item` (same device and inode:
+/// catches bind mounts and case-insensitive names that paths miss).
+fn within_by_identity(dir: &Path, item: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(it) = fs::symlink_metadata(item) else {
+        return false;
+    };
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    dir.ancestors()
+        .any(|a| fs::metadata(a).is_ok_and(|m| m.dev() == it.dev() && m.ino() == it.ino()))
 }
 
 /// Refuse what can never work: a folder into itself or its own child, the
@@ -477,7 +529,9 @@ pub fn check(job: &Job) -> Result<(), String> {
                         None => break,
                     }
                 }
-                if is_dir(&item.src) && inside(dir, &item.src) {
+                if is_dir(&item.src)
+                    && (inside(dir, &item.src) || within_by_identity(dir, &item.src))
+                {
                     return Err(format!("Can't put {name} inside itself"));
                 }
             }
@@ -531,7 +585,8 @@ pub fn run(job: &Job, progress: &mut dyn FnMut(f32)) -> Outcome {
             got += b;
             progress(base + (got as f32 / all as f32).min(1.0) / n);
         };
-        match one(job, item, &mut bytes) {
+        let placed: Vec<PathBuf> = out.done.iter().map(|(_, to)| to.clone()).collect();
+        match one(job, item, &placed, &mut bytes) {
             Ok(Some(to)) => out.done.push((item.src.clone(), to)),
             Ok(None) => out.skipped.push(item.src.clone()),
             Err(e) => {
@@ -555,7 +610,13 @@ pub fn run(job: &Job, progress: &mut dyn FnMut(f32)) -> Outcome {
 }
 
 /// Place one item: where it went, or None when skipped / already there.
-fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<PathBuf>> {
+/// `placed` are the targets this job has filled so far.
+fn one(
+    job: &Job,
+    item: &Item,
+    placed: &[PathBuf],
+    bytes: &mut dyn FnMut(u64),
+) -> io::Result<Option<PathBuf>> {
     let now = std::time::SystemTime::now();
     if job.mode == Mode::Trash {
         return job.trash.put(&item.src, now, &job.stop, bytes).map(Some);
@@ -564,11 +625,17 @@ fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<
         fs::create_dir_all(&item.dir)?;
     }
     let mut target = item.target();
+    let mut replaced = false;
     if exists(&target) {
-        if job.mode == Mode::Move && same_file(&item.src, &target) {
+        if job.mode == Mode::Move && is_itself(&item.src, &target) {
             return Ok(None);
         }
-        match item.clash {
+        // Never replace what this job just put there.
+        let answer = match item.clash {
+            Some(Clash::Replace) if placed.contains(&target) => Some(Clash::KeepBoth),
+            a => a,
+        };
+        match answer {
             None => {
                 return Err(io::Error::other(format!(
                     "{} appeared there meanwhile",
@@ -582,7 +649,7 @@ fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<
                     .join(free_name(&item.dir, &item.name, is_dir(&item.src)));
             }
             Some(Clash::Replace) => {
-                if same_file(&item.src, &target) {
+                if is_itself(&item.src, &target) {
                     return Ok(None);
                 }
                 if real_place(&item.src).starts_with(real_place(&target)) {
@@ -591,18 +658,35 @@ fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<
                         shown(&item.name)
                     )));
                 }
+                let root = fs::canonicalize(job.trash.root())
+                    .unwrap_or_else(|_| job.trash.root().to_path_buf());
+                if inside(job.trash.root(), &target) || real_place(&target).starts_with(&root) {
+                    return Err(io::Error::other(format!(
+                        "won't replace {}: the Trash is in it",
+                        shown(&item.name)
+                    )));
+                }
                 job.trash.put(&target, now, &job.stop, &mut |_| {})?;
+                replaced = true;
             }
         }
     }
-    match job.mode {
-        Mode::Move => {
-            move_to(&item.src, &target, job.force_copy, &job.stop, bytes)?;
-            job.trash.forget(&item.src);
-        }
-        Mode::Copy => copy_to(&item.src, &target, &job.stop, bytes)?,
+    let placed = match job.mode {
+        Mode::Move => move_to(&item.src, &target, job.force_copy, &job.stop, bytes)
+            .map(|()| job.trash.forget(&item.src)),
+        Mode::Copy => copy_to(&item.src, &target, &job.stop, bytes),
         Mode::Trash => unreachable!(),
-    }
+    };
+    placed.map_err(|e| {
+        if replaced {
+            io::Error::other(format!(
+                "{e} (the old {} is in the Trash)",
+                shown(&item.name)
+            ))
+        } else {
+            e
+        }
+    })?;
     Ok(Some(target))
 }
 
@@ -879,7 +963,13 @@ pub(crate) mod tests {
         let w = Place::new();
         let a = w.file("from/a.txt", "a");
         let mut items = vec![Item::new(a.clone(), w.p("from"))];
-        assert_eq!(plan_clashes(Mode::Copy, &items), [0]);
+        assert_eq!(
+            plan_clashes(Mode::Copy, &items),
+            [Clashing {
+                item: 0,
+                among: false
+            }]
+        );
         items[0].clash = Some(Clash::Replace);
         let out = go(&w.job(Mode::Copy, items.clone()));
         assert_eq!(
@@ -926,7 +1016,23 @@ pub(crate) mod tests {
             items.push(Item::new(w.file(&format!("from/{n}"), "new"), w.p("to")));
             w.file(&format!("to/{n}"), "old");
         }
-        assert_eq!(plan_clashes(Mode::Move, &items), [0, 1, 2]);
+        assert_eq!(
+            plan_clashes(Mode::Move, &items),
+            [
+                Clashing {
+                    item: 0,
+                    among: false
+                },
+                Clashing {
+                    item: 1,
+                    among: false
+                },
+                Clashing {
+                    item: 2,
+                    among: false
+                }
+            ]
+        );
         items[0].clash = Some(Clash::Skip);
         items[1].clash = Some(Clash::Replace);
         items[2].clash = Some(Clash::KeepBoth);
@@ -949,7 +1055,13 @@ pub(crate) mod tests {
         let a = w.file("from/x/notes.txt", "x");
         let b = w.file("from/y/notes.txt", "y");
         let mut items = vec![Item::new(a, w.p("to")), Item::new(b, w.p("to"))];
-        assert_eq!(plan_clashes(Mode::Move, &items), [1]);
+        assert_eq!(
+            plan_clashes(Mode::Move, &items),
+            [Clashing {
+                item: 1,
+                among: true
+            }]
+        );
         items[1].clash = Some(Clash::KeepBoth);
         let out = go(&w.job(Mode::Move, items));
         assert_eq!(out.error, None);
@@ -1013,7 +1125,13 @@ pub(crate) mod tests {
         // throw away the very thing being placed.
         let inner = w.file("to/A/A", "inner");
         let mut items = vec![Item::new(inner.clone(), w.p("to"))];
-        assert_eq!(plan_clashes(Mode::Move, &items), [0]);
+        assert_eq!(
+            plan_clashes(Mode::Move, &items),
+            [Clashing {
+                item: 0,
+                among: false
+            }]
+        );
         items[0].clash = Some(Clash::Replace);
         let out = go(&w.job(Mode::Move, items));
         assert!(out.error.is_some());
@@ -1245,5 +1363,106 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(read_s(&d.path().join("dest").join(&name)), "long");
+    }
+
+    #[test]
+    fn duplicates_in_selection_are_marked_and_never_replaced() {
+        let w = Place::new();
+        let a = w.file("from/x/n.txt", "x");
+        let b = w.file("from/y/n.txt", "y");
+        let mut items = vec![Item::new(a, w.p("to")), Item::new(b, w.p("to"))];
+        assert_eq!(
+            plan_clashes(Mode::Move, &items),
+            [Clashing {
+                item: 1,
+                among: true
+            }]
+        );
+        // Even if asked to, the first one placed is not thrown away.
+        items[1].clash = Some(Clash::Replace);
+        let out = go(&w.job(Mode::Move, items));
+        assert_eq!(out.error, None);
+        assert_eq!(read(&w.p("to/n.txt")), "x");
+        assert_eq!(read(&w.p("to/n (2).txt")), "y");
+        assert!(!w.trash.files().exists() || fs::read_dir(w.trash.files()).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn hard_link_at_target_is_a_clash_not_a_no_op() {
+        let w = Place::new();
+        let a = w.file("from/a", "a");
+        fs::hard_link(&a, w.p("to/a")).unwrap();
+        let items = vec![Item::new(a.clone(), w.p("to"))];
+        assert_eq!(
+            plan_clashes(Mode::Move, &items),
+            [Clashing {
+                item: 0,
+                among: false
+            }]
+        );
+        let out = go(&w.job(Mode::Move, items));
+        assert!(out.error.is_some(), "unanswered clash");
+        assert!(a.exists());
+    }
+
+    #[test]
+    fn replace_never_touches_the_trash() {
+        let w = Place::new();
+        let trash = Trash::new(w.p("to/X/Trash"));
+        let a = w.file("from/X", "new");
+        let mut item = Item::new(a.clone(), w.p("to"));
+        item.clash = Some(Clash::Replace);
+        fs::create_dir_all(w.p("to/X/Trash/files")).unwrap();
+        let mut job = w.job(Mode::Move, vec![item]);
+        job.trash = trash;
+        let out = go(&job);
+        assert!(out.error.is_some());
+        assert!(w.p("to/X/Trash/files").is_dir());
+        assert_eq!(read(&a), "new");
+    }
+
+    #[test]
+    fn failed_replace_says_the_old_one_is_in_the_trash() {
+        if is_root() {
+            return;
+        }
+        let w = Place::new();
+        let a = w.file("locked/a", "new");
+        w.file("to/a", "old");
+        fs::set_permissions(w.p("locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        let mut item = Item::new(a.clone(), w.p("to"));
+        item.clash = Some(Clash::Replace);
+        let out = go(&w.job(Mode::Move, vec![item]));
+        fs::set_permissions(w.p("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        let e = out.error.unwrap();
+        assert!(e.contains("Trash"), "{e}");
+        assert_eq!(read(&w.trash.files().join("a")), "old");
+        assert_eq!(read(&a), "new");
+    }
+
+    #[test]
+    fn checked_rename_never_replaces() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |n: &str| d.path().join(n);
+        fs::write(p("f"), "f").unwrap();
+        fs::write(p("g"), "g").unwrap();
+        assert!(rename_checked(&p("f"), &p("g")).is_err());
+        assert_eq!(fs::read_to_string(p("g")).unwrap(), "g");
+        rename_checked(&p("f"), &p("h")).unwrap();
+        assert!(!p("f").exists() && p("h").exists());
+        fs::create_dir(p("d")).unwrap();
+        fs::write(p("d/in"), "").unwrap();
+        fs::create_dir(p("e")).unwrap();
+        assert!(
+            rename_checked(&p("d"), &p("e")).is_err(),
+            "not even an empty folder"
+        );
+        assert!(p("d/in").exists() && p("e").is_dir());
+        rename_checked(&p("d"), &p("k")).unwrap();
+        assert!(p("k/in").exists() && !p("d").exists());
+        // A link is moved as a link.
+        symlink("k", p("l")).unwrap();
+        rename_checked(&p("l"), &p("m")).unwrap();
+        assert!(fs::symlink_metadata(p("m")).unwrap().is_symlink());
     }
 }

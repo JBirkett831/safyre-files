@@ -10,7 +10,7 @@ use crate::{
     model::{
         apps::{App, TERMINAL, exec_command},
         glow::{folder_glow, glow},
-        ops::{self, Clash, Item, Job, Mode},
+        ops::{self, Clash, Clashing, Item, Job, Mode},
         place::{Location, Place},
         recent,
         seen::Seen,
@@ -155,7 +155,7 @@ pub struct Asking {
     job: Job,
     picked: Vec<Picked>,
     /// Items (indices into the job) whose target is taken.
-    clashes: Vec<usize>,
+    clashes: Vec<Clashing>,
     at: usize,
     pub for_all: bool,
 }
@@ -163,8 +163,14 @@ pub struct Asking {
 impl Asking {
     /// The name already there.
     pub fn name(&self) -> String {
-        let item = &self.job.items[self.clashes[self.at]];
+        let item = &self.job.items[self.clashes[self.at].item];
         item.name.to_string_lossy().into_owned()
+    }
+
+    /// The name is taken by another carried thing, not by something
+    /// already there: Replace isn't offered.
+    pub fn among(&self) -> bool {
+        self.clashes[self.at].among
     }
 
     /// Questions left, this one included.
@@ -910,6 +916,9 @@ impl State {
     }
 
     fn answer(&mut self, c: Clash) -> Effect {
+        if c == Clash::Replace && self.ask.as_ref().is_some_and(Asking::among) {
+            return Effect::None;
+        }
         let Some(mut ask) = self.ask.take() else {
             return Effect::None;
         };
@@ -918,8 +927,15 @@ impl State {
         } else {
             ask.at + 1
         };
-        for &i in &ask.clashes[ask.at..upto] {
-            ask.job.items[i].clash = Some(c);
+        for k in &ask.clashes[ask.at..upto] {
+            // "Replace for all" keeps both where the name is another
+            // carried thing's.
+            let c = if k.among && c == Clash::Replace {
+                Clash::KeepBoth
+            } else {
+                c
+            };
+            ask.job.items[k.item].clash = Some(c);
         }
         ask.at = upto;
         if ask.at < ask.clashes.len() {
@@ -1168,6 +1184,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         fs::create_dir_all(home.path().join("Documents/School")).unwrap();
         fs::create_dir_all(home.path().join("Downloads")).unwrap();
+        fs::create_dir_all(home.path().join("Music")).unwrap();
         fs::write(home.path().join("Documents/notes.txt"), "").unwrap();
         fs::write(home.path().join("todo.txt"), "").unwrap();
         fs::write(home.path().join(".hidden"), "").unwrap();
@@ -1233,7 +1250,14 @@ mod tests {
         let c = f.state.contents(SystemTime::now());
         assert_eq!(
             names(&c.folders),
-            ["Recent", "Downloads", "Applications", "Trash", "Documents"]
+            [
+                "Recent",
+                "Downloads",
+                "Applications",
+                "Trash",
+                "Documents",
+                "Music"
+            ]
         );
         assert_eq!(names(&c.files), ["todo.txt"]);
         assert_eq!(c.folders[0].place, Some(Place::Recent));
@@ -2089,5 +2113,34 @@ mod tests {
         let e = f.state.on_action(Action::PutIn(i), now);
         let Effect::Run(job) = e else { panic!("{e:?}") };
         assert_eq!(job.items[0].dir, f.home.path().join("Documents"));
+    }
+
+    #[test]
+    fn same_names_among_carried_offer_no_replace() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        fs::write(f.home.path().join("notes.txt"), "home").unwrap();
+        fs::write(f.home.path().join("Downloads/notes.txt"), "dl").unwrap();
+        f.state.refresh();
+        let i = file_index(&mut f, "notes.txt");
+        f.state.on_action(Action::PickFile(i), now);
+        let now = go_into(&mut f, "Downloads", now);
+        f.state.on_action(Action::PickFile(0), now);
+        f.state.on_action(Action::Ring(0), now);
+        let now = now + ZOOM_TIME;
+        let i = folder_index(&mut f, "Music");
+        f.state.on_action(Action::PutIn(i), now);
+        let ask = f.state.ask.as_ref().unwrap();
+        assert!(ask.among());
+        assert_eq!(
+            f.state.on_action(Action::Answer(Clash::Replace), now),
+            Effect::None
+        );
+        assert!(f.state.ask.is_some(), "Replace isn't offered here");
+        let e = f.state.on_action(Action::Answer(Clash::KeepBoth), now);
+        finish(&mut f, e, now);
+        let m = f.home.path().join("Music");
+        assert_eq!(fs::read_to_string(m.join("notes.txt")).unwrap(), "home");
+        assert_eq!(fs::read_to_string(m.join("notes (2).txt")).unwrap(), "dl");
     }
 }

@@ -658,12 +658,14 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
             w - 16.0,
             0.1,
         ));
-        let answers = [
+        let all = [
             (Clash::Replace, "Replace"),
             (Clash::KeepBoth, "Keep both"),
             (Clash::Skip, "Skip"),
         ];
-        let cell = (w - 16.0) / 3.0;
+        // Two carried things with one name: never Replace one with the other.
+        let answers = if ask.among() { &all[1..] } else { &all[..] };
+        let cell = (w - 16.0) / answers.len() as f32;
         for (i, (c, text)) in answers.iter().enumerate() {
             let ax = x - w / 2.0 + 8.0 + cell * (i as f32 + 0.5);
             scene.items.push(ui(ax, r1 + ROW, text, cell - 4.0, 0.1));
@@ -1330,5 +1332,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn same_names_among_carried_show_no_replace() {
+        let d = home();
+        fs::create_dir(d.path().join("other")).unwrap();
+        fs::write(d.path().join("other/todo.txt"), "o").unwrap();
+        let mut s = state(d.path());
+        s.on_action(Action::PickFile(0), settled());
+        s.location.enter(Place::Folder(d.path().join("other")));
+        s.refresh();
+        s.on_action(Action::PickFile(0), settled());
+        s.location.up();
+        s.refresh();
+        let docs = folder_named(&mut s, "Documents");
+        s.on_action(Action::PutIn(docs), settled());
+        let scene = build(&mut s, W, H, settled());
+        let answers: Vec<Target> = targets_of(&scene, |t| matches!(t, Target::Answer(_)))
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(
+            answers,
+            [Target::Answer(Clash::KeepBoth), Target::Answer(Clash::Skip)]
+        );
     }
 }
