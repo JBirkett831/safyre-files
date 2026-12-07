@@ -123,6 +123,8 @@ pub const PEEK_SIZE: f32 = 9.5;
 pub const TITLE_SIZE: f32 = 15.0;
 pub const RING_LABEL_SIZE: f32 = 11.0;
 pub const BEAD_R: f32 = 11.0;
+/// Shown at the bottom when there's more than fits.
+pub const SCROLL_HINT: &str = "Scroll for more";
 
 /// Roughly how many characters of Inter fit in `w` at `size`.
 pub fn chars_for(w: f32, size: f32) -> usize {
@@ -308,6 +310,19 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                 ));
             }
         }
+    }
+    if lay.content_height > lay.view_height
+        && state.scroll < lay.content_height - lay.view_height - 1.0
+    {
+        scene.items.push(label(
+            area.cx,
+            cy + iry * 0.9,
+            SCROLL_HINT,
+            10.0,
+            irx * 0.5,
+            0.55,
+            alpha,
+        ));
     }
     if let Some(err) = &contents.error {
         scene
@@ -497,6 +512,24 @@ mod tests {
         s.on_action(crate::state::Action::Enter(2), now);
         assert!(build(&mut s, W, H, now).animating);
         assert!(!build(&mut s, W, H, now + std::time::Duration::from_secs(1)).animating);
+    }
+
+    #[test]
+    fn scroll_hint_when_overflowing() {
+        let d = home();
+        let mut s = state(d.path());
+        let hint = |scene: &Scene| {
+            scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Label { text, .. } if text == SCROLL_HINT))
+        };
+        assert!(!hint(&build(&mut s, W, H, settled())));
+        for i in 0..300 {
+            fs::write(d.path().join(format!("f{i}")), "").unwrap();
+        }
+        s.refresh();
+        assert!(hint(&build(&mut s, W, H, settled())));
     }
 
     #[test]

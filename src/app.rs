@@ -1,0 +1,258 @@
+//! The window's event loop: input → state, state → scene → screen.
+
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+    time::{Duration, Instant, SystemTime},
+};
+
+use winit::{
+    application::ApplicationHandler,
+    dpi::LogicalSize,
+    event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{Key, ModifiersState, NamedKey},
+    platform::wayland::WindowAttributesExtWayland,
+    window::{Window, WindowId},
+};
+
+use crate::{
+    model::{apps, seen::Seen},
+    render::{Renderer, gpu::Gpu},
+    scene::{self, Scene, Target},
+    state::{Action, Effect, State},
+};
+
+/// Two clicks on the same bead within this time open it.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Read the folder again this often, to see new files arrive.
+const REFRESH: Duration = Duration::from_secs(2);
+/// Frame interval while a strong glow breathes (no need for 60 fps).
+const PULSE_FRAME: Duration = Duration::from_millis(50);
+/// One wheel notch scrolls this far.
+const LINE: f32 = 40.0;
+
+pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let state = State::new(
+        start,
+        home,
+        Seen::load(&Seen::default_path()),
+        apps::load_apps(&apps::app_dirs()),
+    );
+    let el = EventLoop::new()?;
+    let mut app = App {
+        state,
+        gpu: None,
+        renderer: None,
+        scene: Scene::default(),
+        pointer: (0.0, 0.0),
+        mods: ModifiersState::empty(),
+        last_click: None,
+        started: Instant::now(),
+        last_refresh: Instant::now(),
+        error: None,
+    };
+    el.run_app(&mut app)?;
+    match app.error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+struct App {
+    state: State,
+    gpu: Option<Gpu>,
+    renderer: Option<Renderer>,
+    scene: Scene,
+    pointer: (f32, f32),
+    mods: ModifiersState,
+    last_click: Option<(Instant, Target)>,
+    started: Instant,
+    last_refresh: Instant,
+    error: Option<anyhow::Error>,
+}
+
+impl App {
+    fn window(&self) -> Option<&Window> {
+        self.gpu.as_ref().map(|g| &g.window)
+    }
+
+    fn redraw(&self) {
+        if let Some(w) = self.window() {
+            w.request_redraw();
+        }
+    }
+
+    fn act(&mut self, a: Action) {
+        match self.state.on_action(a, SystemTime::now()) {
+            Effect::None => {}
+            Effect::Redraw => self.redraw(),
+            Effect::Spawn(program, args) => {
+                spawn(&program, &args);
+                self.redraw();
+            }
+        }
+        if matches!(a, Action::Enter(_) | Action::Open(_))
+            && let Err(e) = self.state.seen.save()
+        {
+            eprintln!("safyre-files: can't save what was opened: {e}");
+        }
+    }
+
+    fn click(&mut self) {
+        let target = scene::hit(&self.scene, self.pointer.0, self.pointer.1);
+        let now = Instant::now();
+        let double = self
+            .last_click
+            .is_some_and(|(t, last)| last == target && now - t < DOUBLE_CLICK);
+        self.last_click = Some((now, target));
+        match target {
+            Target::Folder(i) => self.act(Action::Enter(i)),
+            Target::Ring(d) => self.act(Action::Ring(d)),
+            Target::File(i) if double => {
+                self.last_click = None;
+                self.act(Action::Open(i));
+            }
+            Target::File(_) | Target::Empty => {}
+        }
+    }
+
+    /// Whether anything shown glows strongly enough to breathe.
+    fn breathing(&self) -> bool {
+        self.scene.items.iter().any(|i| match i {
+            scene::Item::Drop { glow, .. } | scene::Item::Bead { glow, .. } => *glow >= 0.67,
+            _ => false,
+        })
+    }
+
+    fn draw(&mut self) {
+        let (Some(gpu), Some(renderer)) = (&self.gpu, &mut self.renderer) else {
+            return;
+        };
+        let scale = gpu.window.scale_factor() as f32;
+        let size = gpu.window.inner_size();
+        let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
+        renderer.set_scale(scale);
+        self.scene = scene::build(&mut self.state, w, h, SystemTime::now());
+        let t = self.started.elapsed().as_secs_f32();
+        let pulse = 1.0 + 0.2 * (t * std::f32::consts::TAU / 2.2).sin();
+        renderer.draw(&self.scene, w, h, (size.width, size.height), pulse);
+        gpu.present();
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("Files")
+            .with_name("safyre-files", "safyre-files")
+            .with_inner_size(LogicalSize::new(960.0, 640.0));
+        let made = Gpu::create(el, attrs).and_then(|(gpu, gl)| Ok((gpu, Renderer::new(gl)?)));
+        match made {
+            Ok((gpu, renderer)) => {
+                self.gpu = Some(gpu);
+                self.renderer = Some(renderer);
+                self.redraw();
+            }
+            Err(e) => {
+                self.error = Some(e);
+                el.exit();
+            }
+        }
+    }
+
+    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
+        if let StartCause::ResumeTimeReached { .. } = cause {
+            if self.last_refresh.elapsed() >= REFRESH {
+                // Re-read the folder, to see new files arrive.
+                self.state.refresh();
+                self.last_refresh = Instant::now();
+            }
+            self.redraw();
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => el.exit(),
+            WindowEvent::Resized(size) => {
+                if let Some(g) = &self.gpu {
+                    g.resize(size.width, size.height);
+                }
+                self.redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => self.redraw(),
+            WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = self.window().map_or(1.0, |w| w.scale_factor()) as f32;
+                self.pointer = (position.x as f32 / s, position.y as f32 / s);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => self.click(),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -y * LINE,
+                    MouseScrollDelta::PixelDelta(p) => {
+                        -(p.y as f32) / self.window().map_or(1.0, |w| w.scale_factor()) as f32
+                    }
+                };
+                self.act(Action::Scroll(dy));
+            }
+            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Backspace | NamedKey::Escape) => self.act(Action::Up),
+                    Key::Named(NamedKey::Enter) => {
+                        if let Target::File(i) =
+                            scene::hit(&self.scene, self.pointer.0, self.pointer.1)
+                        {
+                            self.act(Action::Open(i));
+                        }
+                    }
+                    Key::Character(c) if self.mods.control_key() && c.eq_ignore_ascii_case("h") => {
+                        self.act(Action::ToggleHidden)
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        if self.scene.animating {
+            self.redraw();
+            el.set_control_flow(ControlFlow::Poll);
+            return;
+        }
+        let refresh = self.last_refresh + REFRESH;
+        let next = if self.breathing() {
+            refresh.min(Instant::now() + PULSE_FRAME)
+        } else {
+            refresh
+        };
+        el.set_control_flow(ControlFlow::WaitUntil(next));
+    }
+}
+
+/// Start a program, detached; reap it when it exits.
+fn spawn(program: &str, args: &[String]) {
+    match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(e) => eprintln!("safyre-files: can't start {program}: {e}"),
+    }
+}

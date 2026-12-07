@@ -6,6 +6,15 @@ license = "MIT"
 description = "Safyre's drop file manager"
 
 [dependencies]
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+glow = "0.16"
+fontdue = "0.9.5"
+resvg = "0.45"
+png = "0.17"
+anyhow = "1"
 
 [dev-dependencies]
 tempfile = "3"

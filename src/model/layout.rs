@@ -44,11 +44,61 @@ pub struct Layout {
 
 /// Largest drop width, and the gap between drops.
 pub const DROP_MAX: f32 = 150.0;
+/// Smallest drop cell, before scrolling takes over.
+pub const DROP_MIN: f32 = 90.0;
 const DROP_GAP: f32 = 16.0;
 /// A bead's cell: the bead plus its name under it.
 pub const BEAD_CELL: (f32, f32) = (96.0, 44.0);
 const BEAD_BOX: (f32, f32) = (88.0, 40.0);
 const SECTION_GAP: f32 = 12.0;
+
+/// One row: what it holds, its items' size, and its height.
+struct Row {
+    slot: Slot,
+    indices: Vec<usize>,
+    w: f32,
+    h: f32,
+    pitch: f32,
+}
+
+/// The rows with drop cells of `cell` px, their total height, and how many
+/// drops fit across.
+fn rows_for(folders: usize, files: usize, width: f32, cell: f32) -> (Vec<Row>, f32, usize) {
+    let drop_cols = ((width / cell).floor() as usize).clamp(1, 8);
+    let drop_w = (cell.min(width / drop_cols as f32) - DROP_GAP).max(0.0);
+    let drop_h = 0.82 * drop_w;
+    let mut rows = Vec::new();
+    for chunk in (0..folders).collect::<Vec<_>>().chunks(drop_cols) {
+        rows.push(Row {
+            slot: Slot::Drop,
+            indices: chunk.to_vec(),
+            w: drop_w,
+            h: drop_h,
+            pitch: drop_h + DROP_GAP,
+        });
+    }
+    let bead_cols = ((width / BEAD_CELL.0).floor() as usize).max(1);
+    for chunk in (folders..folders + files)
+        .collect::<Vec<_>>()
+        .chunks(bead_cols)
+    {
+        rows.push(Row {
+            slot: Slot::Bead,
+            indices: chunk.to_vec(),
+            w: BEAD_BOX.0,
+            h: BEAD_BOX.1,
+            pitch: BEAD_CELL.1,
+        });
+    }
+    let mut height = 0.0;
+    for (i, r) in rows.iter().enumerate() {
+        if i > 0 && rows[i - 1].slot != r.slot {
+            height += SECTION_GAP;
+        }
+        height += r.pitch;
+    }
+    (rows, height, drop_cols)
+}
 
 pub fn layout(folders: usize, files: usize, area: Oval, scroll: f32) -> Layout {
     let half_w = area.rx * std::f32::consts::FRAC_1_SQRT_2;
@@ -56,43 +106,15 @@ pub fn layout(folders: usize, files: usize, area: Oval, scroll: f32) -> Layout {
     let (left, top) = (area.cx - half_w, area.cy - half_h);
     let (width, height) = (2.0 * half_w, 2.0 * half_h);
 
-    // Rows of (index, slot, w, h), laid out top-down in content space.
-    let mut rows: Vec<(Slot, Vec<usize>, f32, f32, f32)> = Vec::new(); // slot, indices, cell w, cell h, pitch
-    let drop_cols = ((width / DROP_MAX).floor() as usize).clamp(1, 6);
-    let drop_w = (DROP_MAX.min(width / drop_cols as f32) - DROP_GAP).max(0.0);
-    let drop_h = 0.82 * drop_w;
-    for chunk in (0..folders).collect::<Vec<_>>().chunks(drop_cols) {
-        rows.push((
-            Slot::Drop,
-            chunk.to_vec(),
-            drop_w,
-            drop_h,
-            drop_h + DROP_GAP,
-        ));
+    // Drops shrink, a step at a time, until everything fits; below
+    // DROP_MIN the folder scrolls instead.
+    let mut cell = DROP_MAX;
+    let (mut rows, mut content_height, mut drop_cols) = rows_for(folders, files, width, cell);
+    while content_height > height && cell > DROP_MIN {
+        cell = (cell - 15.0).max(DROP_MIN);
+        (rows, content_height, drop_cols) = rows_for(folders, files, width, cell);
     }
     let bead_cols = ((width / BEAD_CELL.0).floor() as usize).max(1);
-    for chunk in (folders..folders + files)
-        .collect::<Vec<_>>()
-        .chunks(bead_cols)
-    {
-        rows.push((
-            Slot::Bead,
-            chunk.to_vec(),
-            BEAD_BOX.0,
-            BEAD_BOX.1,
-            BEAD_CELL.1,
-        ));
-    }
-
-    let mut content_height = 0.0;
-    let mut prev = None;
-    for (slot, _, _, _, pitch) in &rows {
-        if prev.is_some_and(|p| p != *slot) {
-            content_height += SECTION_GAP;
-        }
-        content_height += pitch;
-        prev = Some(*slot);
-    }
     // Centred when it fits; else from the top, moved by the scroll.
     let start = if content_height <= height {
         top + (height - content_height) / 2.0
@@ -103,7 +125,14 @@ pub fn layout(folders: usize, files: usize, area: Oval, scroll: f32) -> Layout {
     let mut items = Vec::new();
     let mut y = start;
     let mut prev = None;
-    for (slot, indices, w, h, pitch) in rows {
+    for Row {
+        slot,
+        indices,
+        w,
+        h,
+        pitch,
+    } in rows
+    {
         if prev.is_some_and(|p| p != slot) {
             y += SECTION_GAP;
         }
@@ -224,6 +253,20 @@ mod tests {
                 (4, Slot::Bead)
             ]
         );
+    }
+
+    #[test]
+    fn many_folders_shrink_to_fit() {
+        let l = layout(12, 0, OVAL, 0.0);
+        assert_eq!(l.items.len(), 12);
+        assert!(l.content_height <= l.view_height);
+    }
+
+    #[test]
+    fn drops_never_shrink_below_minimum() {
+        let l = layout(200, 0, OVAL, 0.0);
+        assert!(l.items.iter().all(|p| p.w >= DROP_MIN - DROP_GAP - 1e-3));
+        assert!(l.content_height > l.view_height);
     }
 
     #[test]
