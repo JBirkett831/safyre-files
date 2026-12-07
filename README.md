@@ -29,6 +29,22 @@ picker drop (`safyre-files --pick`, request on stdin, answer on stdout).
 Open and Choose folder start on Recent; Save starts in Downloads, or in
 `~/Applications` for installers, with the name ready to type.
 
+## Applications
+
+Applications shows every app; you can group apps into your own drops
+(kept in `~/.config/safyre-files/app-groups.tsv`). Carry one installer
+(AppImage, `.flatpakref`, `.rpm`) and choose Install: AppImages are copied
+to `~/.local/share/safyre-files/appimages` with a `.desktop` entry (read
+out with `unsquashfs`, never run); Flatpaks go in with `flatpak install
+--user`; RPMs with `pkexec dnf install` (needs a polkit agent). What
+Safyre installed is written down in `~/.config/safyre-files/installed.tsv`;
+Uninstall is offered only for those, and for your own Flatpaks. Installers
+saved into `~/Applications` show as faint beads.
+
+`data/browsers/` holds browser policies (Firefox, Vivaldi) that make them
+ask where to save each download, so the picker comes up; safyre-os
+installs them.
+
 ## Build
 
     cargo build --release

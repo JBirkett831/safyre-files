@@ -1,0 +1,14 @@
+{
+  "policies": {
+    "Preferences": {
+      "browser.download.useDownloadDir": {
+        "Value": false,
+        "Status": "default"
+      },
+      "widget.use-xdg-desktop-portal.file-picker": {
+        "Value": 1,
+        "Status": "default"
+      }
+    }
+  }
+}
