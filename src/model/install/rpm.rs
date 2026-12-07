@@ -31,22 +31,47 @@ fn ask(runner: &dyn Runner, args: &[&std::ffi::OsStr]) -> Result<Finished, Strin
         .map_err(|e| format!("Couldn't run rpm: {e}"))
 }
 
-/// The package name inside an `.rpm` file (only reads it).
+/// The package name inside an `.rpm` file (only reads it). An RPM built
+/// for another kind of processor is refused here with a plain reason:
+/// dnf would only list missing `(x86-64)` libraries.
 pub fn package_name(file: &Path, runner: &dyn Runner) -> Result<String, String> {
     let done = ask(
         runner,
         &[
             "-qp".as_ref(),
             "--qf".as_ref(),
-            "%{NAME}\\n".as_ref(),
+            "%{NAME} %{ARCH}\\n".as_ref(),
             file.as_os_str(),
         ],
     )?;
-    let name = done.stdout.trim();
-    if !done.ok() || name.contains('\n') || !valid_name(name) {
+    let out = done.stdout.trim();
+    let (name, arch) = out.split_once(' ').unwrap_or((out, ""));
+    if !done.ok() || out.contains('\n') || !valid_name(name) {
         return Err("That isn't an RPM package".into());
     }
+    fits_here(arch, std::env::consts::ARCH)?;
     Ok(name.to_string())
+}
+
+/// Whether a package built for `arch` runs on a `here` computer.
+fn fits_here(arch: &str, here: &str) -> Result<(), String> {
+    let kind = |a: &str| {
+        match a {
+            "x86_64" | "i686" | "i386" => "Intel/AMD (x86)",
+            "aarch64" => "ARM",
+            other => other,
+        }
+        .to_string()
+    };
+    if arch.is_empty() || arch == "noarch" || arch == here || kind(arch) == kind(here) {
+        Ok(())
+    } else {
+        Err(format!(
+            "This is made for {} computers, and this one is {}, so it can't be installed here",
+            kind(arch),
+            kind(here)
+        ))
+    }
 }
 
 fn is_installed(name: &str, runner: &dyn Runner) -> Result<bool, String> {
@@ -332,6 +357,30 @@ mod tests {
     }
 
     #[test]
+    fn other_processor_is_refused_plainly() {
+        assert!(fits_here("aarch64", "aarch64").is_ok());
+        assert!(fits_here("noarch", "aarch64").is_ok());
+        assert!(fits_here("i686", "x86_64").is_ok());
+        let e = fits_here("x86_64", "aarch64").unwrap_err();
+        assert!(e.contains("Intel/AMD") && e.contains("ARM"), "{e}");
+
+        // Nothing is dry-run or asked as root for it.
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("Discord.rpm");
+        std::fs::write(&f, "").unwrap();
+        let r = FakeRunner::default();
+        let other = if std::env::consts::ARCH == "aarch64" {
+            "x86_64"
+        } else {
+            "aarch64"
+        };
+        r.on("rpm -qp", 0, &format!("discord {other}\n"));
+        let e = install(&f, &r, &mut |_| {}).unwrap_err();
+        assert!(e.contains("can't be installed here"), "{e}");
+        assert_eq!(r.lines().len(), 1);
+    }
+
+    #[test]
     fn rpm_install_via_pkexec_dnf() {
         let d = tempfile::tempdir().unwrap();
         let f = d.path().join("my tree $(x).rpm");
@@ -343,7 +392,7 @@ mod tests {
         let lines = r.lines();
         assert_eq!(
             lines[0],
-            format!("rpm -qp --qf %{{NAME}}\\n {}", f.display())
+            format!("rpm -qp --qf %{{NAME}} %{{ARCH}}\\n {}", f.display())
         );
         // The dry run comes before anything runs as root.
         let dry = lines
