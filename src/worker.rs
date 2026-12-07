@@ -27,6 +27,12 @@ pub enum Report {
     /// How far the running install or uninstall has got, 0..=1.
     AppProgress(f32),
     AppDone(Box<AppDone>),
+    /// The names to search, gathered under `roots`.
+    Indexed {
+        roots: Vec<PathBuf>,
+        hidden: bool,
+        entries: std::sync::Arc<Vec<crate::model::search::Entry>>,
+    },
 }
 
 /// Installing or uninstalling.
@@ -208,6 +214,28 @@ impl Worker {
             eprintln!("safyre-files: can't start installing: {e}");
             Box::new(back)
         })
+    }
+
+    /// Gather the names under `roots` for search, on a thread of its own.
+    pub fn index(&self, roots: Vec<PathBuf>, hidden: bool) {
+        let (out, wake) = (self.out.clone(), self.wake.clone());
+        let spawned = std::thread::Builder::new()
+            .name("safyre-files-search".into())
+            .spawn(move || {
+                let entries =
+                    crate::model::search::index(&roots, hidden, crate::model::search::BUDGET);
+                let _ = out.send(Report::Indexed {
+                    roots,
+                    hidden,
+                    entries: Arc::new(entries),
+                });
+                if let Ok(w) = wake.lock() {
+                    w();
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("safyre-files: can't start searching: {e}");
+        }
     }
 
     /// Empty the Trash of what is over 30 days old.

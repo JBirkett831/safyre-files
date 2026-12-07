@@ -104,6 +104,8 @@ pub enum Target {
     Reply(Reply),
     /// In the Open with list.
     With(With),
+    /// One of search's results.
+    Hit(usize),
 }
 
 /// What can be done with what is carried.
@@ -347,9 +349,39 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
         rx: irx * 0.97,
         ry: iry * 0.84,
     };
-    let scroll = state.scroll;
     let contents = state.shown(now);
     let (nf, nb) = (contents.folders.len(), contents.files.len());
+    // Search flew to a file: scroll it into the middle once.
+    if state.seek_found {
+        state.seek_found = false;
+        let j = contents
+            .files
+            .iter()
+            .position(|f| f.path.is_some() && f.path == state.found);
+        if let Some(j) = j {
+            let full = layout(nf, nb, area, 0.0);
+            let most = (full.content_height - full.view_height).max(0.0);
+            // Items move up as much as it scrolls: look a view at a time,
+            // then put it in the middle.
+            let step = full.view_height.max(40.0);
+            let mut best = (f32::INFINITY, 0.0);
+            let mut at = 0.0;
+            while at <= most + step {
+                let at_ = at.min(most);
+                if let Some(p) = layout(nf, nb, area, at_)
+                    .items
+                    .iter()
+                    .find(|p| p.index == nf + j)
+                {
+                    best = (0.0, (at_ + p.y - area.cy).clamp(0.0, most));
+                    break;
+                }
+                at += step;
+            }
+            state.scroll = best.1;
+        }
+    }
+    let scroll = state.scroll;
     let lay = layout(nf, nb, area, scroll);
     state.scroll = scroll.min((lay.content_height - lay.view_height).max(0.0));
     // A scrolling folder shows its contents through the oval: items going
@@ -374,12 +406,19 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
             Slot::Drop => {
                 let f = &contents.folders[p.index];
                 let (dw, dh) = (p.w * scale, p.h * scale);
+                // Search lights what matches and dims the rest.
+                let lit = state.lit(&f.name);
+                let alpha = if lit == Some(false) {
+                    alpha * 0.3
+                } else {
+                    alpha
+                };
                 scene.items.push(Item::Drop {
                     x,
                     y,
                     w: dw,
                     h: dh,
-                    glow: f.glow,
+                    glow: if lit == Some(true) { 1.0 } else { f.glow },
                     selected: state.is_picked(f),
                     alpha,
                 });
@@ -457,11 +496,22 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                 let icon = app.and_then(|a| a.icon.clone());
                 // A faint bead: an installer that isn't installed.
                 let faint = if f.dim { 0.4 } else { 1.0 };
+                let lit = state.lit(&f.name);
+                let found = f.path.is_some() && f.path == state.found;
+                let alpha = if lit == Some(false) {
+                    alpha * 0.3
+                } else {
+                    alpha
+                };
                 scene.items.push(Item::Bead {
                     x,
                     y: y - 8.0 * scale,
                     r: BEAD_R * scale * if icon.is_some() { 1.3 } else { 1.0 },
-                    glow: f.glow,
+                    glow: if lit == Some(true) || found {
+                        1.0
+                    } else {
+                        f.glow
+                    },
                     icon,
                     selected: state.is_picked(f),
                     alpha: alpha * faint,
@@ -723,6 +773,10 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
         }
     }
 
+    if let Some(search) = &state.search {
+        search_pill(search, scene, frame);
+    }
+
     // Whatever is open on top takes the clicks.
     let mut modal: Vec<(Area, Target)> = Vec::new();
     let mut under = Target::Dismiss;
@@ -906,6 +960,59 @@ fn overlays(state: &State, scene: &mut Scene, frame: Oval, rename_at: Option<(f3
     scene.targets.clear();
     scene.targets.push((whole, under));
     scene.targets.extend(modal);
+}
+
+/// What is typed, and where Enter would fly: near the top of the oval,
+/// over the contents (they stay clickable around it).
+fn search_pill(search: &crate::state::Search, scene: &mut Scene, frame: Oval) {
+    let ui = |x, y, text: &str, max_w, grey| label(x, y, text, UI_SIZE, 1.0, max_w, grey, 1.0);
+    let rows = search.hits.len().max(1);
+    let h = ROW * (rows as f32 + 1.0) + 8.0;
+    let Some((x, y, w)) = fit(frame, frame.cx, frame.cy - frame.ry * 0.45, 340.0, h) else {
+        return;
+    };
+    scene.items.push(Item::Pill {
+        x,
+        y,
+        w,
+        h,
+        alpha: 1.0,
+    });
+    let top = y - h / 2.0 + 4.0 + ROW / 2.0;
+    let typed = format!("{}|", search.query);
+    let room = chars_for(w - 16.0, UI_SIZE);
+    let typed = if typed.chars().count() > room {
+        let skip = typed.chars().count() - room + 1;
+        format!("…{}", typed.chars().skip(skip).collect::<String>())
+    } else {
+        typed
+    };
+    scene
+        .items
+        .push(label(x, top, &typed, UI_SIZE, 1.0, w - 16.0, 0.05, 1.0));
+    scene.targets.push((rect(x, top, w, ROW), Target::Field));
+    if search.hits.is_empty() {
+        let text = if search.index.is_none() {
+            "Looking…"
+        } else {
+            "Nothing called that"
+        };
+        scene.items.push(ui(x, top + ROW, text, w - 16.0, 0.5));
+    }
+    for (k, hit) in search.hits.iter().enumerate() {
+        let ry = top + ROW * (k as f32 + 1.0);
+        let chosen = k == search.chosen;
+        let text = format!(
+            "{}{} · {}",
+            if chosen { "› " } else { "" },
+            hit.name,
+            hit.trail
+        );
+        scene
+            .items
+            .push(ui(x, ry, &text, w - 16.0, if chosen { 0.05 } else { 0.45 }));
+        scene.targets.push((rect(x, ry, w, ROW), Target::Hit(k)));
+    }
 }
 
 /// The Open with list: the file's name, a row per app, then "always use
@@ -2132,5 +2239,78 @@ mod tests {
         s.on_action(Action::PickFile(i), settled());
         let scene = build(&mut s, W, H, settled());
         assert!(menus(&scene).contains(&Menu::OpenWith));
+    }
+
+    #[test]
+    fn search_pill_lights_matches_inside_oval() {
+        let d = home();
+        fs::create_dir_all(d.path().join("Music")).unwrap();
+        let mut s = state(d.path());
+        s.on_action(Action::Type("doc".into()), settled());
+        for (w, h) in [(W, H), (420.0, 300.0)] {
+            let scene = build(&mut s, w, h, settled());
+            pills_inside(&scene, w, h);
+            assert!(
+                texts(&scene).iter().any(|t| t == "doc|"),
+                "{:?}",
+                texts(&scene)
+            );
+            let hits = targets_of(&scene, |t| matches!(t, Target::Hit(_)));
+            assert_eq!(hits.len(), 1);
+            let (x, y) = centre(&hits[0].0);
+            assert!(inside_frame(w, h, x, y));
+            assert_eq!(hit(&scene, x, y), Target::Hit(0));
+            assert!(texts(&scene).iter().any(|t| t.contains("Documents · Home")));
+            // Documents lit, Music dimmed.
+            let drops: Vec<(f32, f32)> = scene
+                .items
+                .iter()
+                .filter_map(|i| match i {
+                    Item::Drop { glow, alpha, .. } => Some((*glow, *alpha)),
+                    _ => None,
+                })
+                .collect();
+            assert!(drops.iter().any(|&(g, a)| g == 1.0 && a == 1.0));
+            assert!(drops.iter().any(|&(_, a)| a < 0.5));
+            // Drops can still be clicked meanwhile.
+            assert!(!targets_of(&scene, |t| matches!(t, Target::Folder(_))).is_empty());
+        }
+    }
+
+    #[test]
+    fn found_bead_is_lit() {
+        let d = home();
+        let mut s = state(d.path());
+        s.found = Some(d.path().join("todo.txt"));
+        let scene = build(&mut s, W, H, settled());
+        assert!(
+            scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Bead { glow, .. } if *glow == 1.0))
+        );
+    }
+
+    #[test]
+    fn found_file_is_scrolled_into_view() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..300 {
+            fs::write(d.path().join(format!("f{i:03}.txt")), "").unwrap();
+        }
+        let mut s = state(d.path());
+        s.found = Some(d.path().join("f299.txt"));
+        s.seek_found = true;
+        let scene = build(&mut s, W, H, settled());
+        let j = s
+            .contents(settled())
+            .files
+            .iter()
+            .position(|f| f.name == "f299.txt")
+            .unwrap();
+        let spot = targets_of(&scene, |t| *t == Target::File(j));
+        assert_eq!(spot.len(), 1, "scrolled to it");
+        let (x, y) = centre(&spot[0].0);
+        assert_eq!(hit(&scene, x, y), Target::File(j));
+        assert!(!s.seek_found, "only once");
     }
 }

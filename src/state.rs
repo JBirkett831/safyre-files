@@ -27,7 +27,7 @@ mod apps;
 mod extras;
 mod picker;
 pub use apps::{AppBusy, Question, Reply};
-pub use extras::{OpenWith, With};
+pub use extras::{HITS, Hit, OpenWith, Search, With};
 pub use picker::{Control, Picking};
 
 /// How long zooming in or out takes.
@@ -127,6 +127,10 @@ pub enum Action {
     Reply(Reply),
     /// Open with…
     With(With),
+    /// Search: choose the next (1) or previous (-1) result.
+    Next(i32),
+    /// Search: fly to this result.
+    Fly(usize),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -142,6 +146,11 @@ pub enum Effect {
     Finish(Answer),
     /// Install or uninstall (off the window's thread).
     App(AppJob),
+    /// Gather the names under these folders for search (off the thread).
+    Index {
+        roots: Vec<PathBuf>,
+        hidden: bool,
+    },
 }
 
 /// Something carried.
@@ -309,6 +318,12 @@ pub struct State {
     pub user_mimeapps: PathBuf,
     /// The Open with list, while it is open.
     pub open_with: Option<OpenWith>,
+    /// Type-anywhere search under way.
+    pub search: Option<Search>,
+    /// What search flew to, lit until the next move.
+    pub found: Option<PathBuf>,
+    /// Scroll what search found into view (once).
+    pub seek_found: bool,
     cache: Option<Cached>,
     /// What the last frame showed: clicks name items by their place in it.
     drawn: Option<(Place, Contents)>,
@@ -346,6 +361,9 @@ impl State {
             mime_lists: vec![home.join(".config/mimeapps.list")],
             user_mimeapps: home.join(".config/mimeapps.list"),
             open_with: None,
+            search: None,
+            found: None,
+            seek_found: false,
             location,
             show_hidden: false,
             scroll: 0.0,
@@ -807,7 +825,46 @@ impl State {
                 _ => Effect::None,
             };
         }
+        // Search lasts while typing; doing anything else ends it.
+        if !matches!(
+            a,
+            Action::Type(_)
+                | Action::Erase
+                | Action::Confirm
+                | Action::Next(_)
+                | Action::Fly(_)
+                | Action::Escape
+                | Action::Scroll(_)
+        ) {
+            self.search = None;
+        }
+        // What search found stays lit until you go somewhere.
+        if matches!(
+            a,
+            Action::Enter(_) | Action::Ring(_) | Action::Up | Action::Type(_) | Action::Fly(_)
+        ) {
+            self.found = None;
+        }
+        let searching = self.search.is_some() && self.typing.is_none();
         match a {
+            Action::Type(text) if self.typing.is_none() => {
+                if self.bubble.is_some() || self.ask.is_some() {
+                    Effect::None
+                } else {
+                    self.search_type(&text, now)
+                }
+            }
+            Action::Erase if searching => self.search_erase(),
+            Action::Confirm if searching => {
+                let k = self.search.as_ref().map_or(0, |s| s.chosen);
+                self.fly(k, now)
+            }
+            Action::Escape if searching => {
+                self.search = None;
+                Effect::Redraw
+            }
+            Action::Next(step) => self.search_next(step),
+            Action::Fly(k) => self.fly(k, now),
             // Still zooming: a double-click's second click must not fall
             // into whatever is under the pointer now.
             Action::Enter(_) | Action::Ring(_) if self.zoom_progress(now) < 1.0 => Effect::None,
@@ -1210,6 +1267,11 @@ impl State {
     pub fn on_report(&mut self, r: Report, now: SystemTime) -> Effect {
         match r {
             Report::AppProgress(_) | Report::AppDone(_) => return self.on_app_report(r, now),
+            Report::Indexed {
+                roots,
+                hidden,
+                entries,
+            } => return self.indexed(roots, hidden, entries),
             Report::Progress(f) => {
                 if let Some(b) = &mut self.busy {
                     b.progress = f;

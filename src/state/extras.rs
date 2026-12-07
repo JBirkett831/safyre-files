@@ -1,11 +1,13 @@
 //! The extras: Open with…, type-anywhere search and Peek.
 
-use std::{path::PathBuf, time::SystemTime};
+use std::{path::PathBuf, sync::Arc, time::SystemTime};
 
 use super::{Effect, State};
 use crate::model::{
     apps::{TERMINAL, exec_with},
     openwith,
+    place::Location,
+    search::{self, Entry},
 };
 
 /// "Open with…": the apps offered for one file.
@@ -53,7 +55,183 @@ pub enum With {
     Default,
 }
 
+/// Type-anywhere search, while letters are typed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Search {
+    pub query: String,
+    /// Where it flies to, best first.
+    pub hits: Vec<Hit>,
+    /// The hit Enter flies to.
+    pub chosen: usize,
+    /// The names to search (None: still being gathered).
+    pub index: Option<Arc<Vec<Entry>>>,
+    /// What the index covers: these folders, hidden names or not.
+    pub roots: Vec<PathBuf>,
+    pub hidden: bool,
+}
+
+/// Something search found.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hit {
+    pub name: String,
+    pub path: PathBuf,
+    pub folder: bool,
+    /// Where it is ("Home › Documents").
+    pub trail: String,
+}
+
+/// Results shown at most.
+pub const HITS: usize = 5;
+
 impl State {
+    /// Whether `name` is lit by the search under way.
+    pub fn lit(&self, name: &str) -> Option<bool> {
+        let q = self.search.as_ref()?.query.trim().to_lowercase();
+        Some(search::how_well(name, &q).is_some())
+    }
+
+    pub(super) fn search_type(&mut self, text: &str, now: SystemTime) -> Effect {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if let Some(s) = &mut self.search {
+            s.query.push_str(&text);
+            self.rehit(now);
+            return Effect::Redraw;
+        }
+        if text.trim().is_empty() {
+            return Effect::None;
+        }
+        let mut roots = vec![self.home.clone()];
+        if let Some(here) = self.here()
+            && !here.starts_with(&self.home)
+        {
+            roots.push(here);
+        }
+        let hidden = self.show_hidden;
+        self.search = Some(Search {
+            query: text,
+            hits: Vec::new(),
+            chosen: 0,
+            index: None,
+            roots: roots.clone(),
+            hidden,
+        });
+        self.rehit(now);
+        Effect::Index { roots, hidden }
+    }
+
+    pub(super) fn search_erase(&mut self) -> Effect {
+        if let Some(s) = &mut self.search {
+            s.query.pop();
+            if s.query.trim().is_empty() {
+                self.search = None;
+            } else {
+                self.rehit(SystemTime::now());
+            }
+        }
+        Effect::Redraw
+    }
+
+    pub(super) fn search_next(&mut self, step: i32) -> Effect {
+        if let Some(s) = &mut self.search
+            && !s.hits.is_empty()
+        {
+            let n = s.hits.len() as i32;
+            s.chosen = (s.chosen as i32 + step).rem_euclid(n) as usize;
+        }
+        Effect::Redraw
+    }
+
+    /// Work out the hits again for the query as it is now: from the index
+    /// once it is there, else from what is in view.
+    fn rehit(&mut self, now: SystemTime) {
+        let Some(s) = &self.search else { return };
+        let q = s.query.trim().to_lowercase();
+        let here = self.here();
+        let found: Vec<(String, PathBuf, bool)> = match &s.index {
+            Some(index) => search::rank(index, &q, here.as_deref(), HITS)
+                .into_iter()
+                .map(|i| {
+                    (
+                        index[i].name.clone(),
+                        index[i].path.clone(),
+                        index[i].folder,
+                    )
+                })
+                .collect(),
+            None => {
+                let c = self.at_hand(now);
+                let mut v: Vec<(u8, bool, String, PathBuf)> = c
+                    .folders
+                    .iter()
+                    .map(|f| (f, true))
+                    .chain(c.files.iter().map(|f| (f, false)))
+                    .filter(|(f, _)| f.app.is_none())
+                    .filter_map(|(f, folder)| {
+                        let path = f.path.clone()?;
+                        let how = search::how_well(&f.name, &q)?;
+                        Some((how, !folder, f.name.clone(), path))
+                    })
+                    .collect();
+                v.sort();
+                v.into_iter()
+                    .take(HITS)
+                    .map(|(_, file, name, path)| (name, path, !file))
+                    .collect()
+            }
+        };
+        let hits: Vec<Hit> = found
+            .into_iter()
+            .map(|(name, path, folder)| Hit {
+                trail: path.parent().map(|p| self.trail(p)).unwrap_or_default(),
+                name,
+                path,
+                folder,
+            })
+            .collect();
+        if let Some(s) = &mut self.search {
+            s.chosen = s.chosen.min(hits.len().saturating_sub(1));
+            s.hits = hits;
+        }
+    }
+
+    /// Fly to hit `k` (Enter: the chosen one).
+    pub(super) fn fly(&mut self, k: usize, now: SystemTime) -> Effect {
+        let Some(hit) = self.search.as_ref().and_then(|s| s.hits.get(k)).cloned() else {
+            return Effect::None;
+        };
+        self.search = None;
+        let folder = if hit.folder {
+            self.seen.mark(&hit.path, now);
+            hit.path.clone()
+        } else {
+            let Some(parent) = hit.path.parent() else {
+                return Effect::None;
+            };
+            self.found = Some(hit.path.clone());
+            self.seek_found = true;
+            parent.to_path_buf()
+        };
+        self.location = Location::to(&self.home, &folder);
+        self.moved(true, now)
+    }
+
+    pub(super) fn indexed(
+        &mut self,
+        roots: Vec<PathBuf>,
+        hidden: bool,
+        entries: Arc<Vec<Entry>>,
+    ) -> Effect {
+        let Some(s) = &mut self.search else {
+            return Effect::None;
+        };
+        if s.roots != roots || s.hidden != hidden {
+            return Effect::None;
+        }
+        s.index = Some(entries);
+        self.rehit(SystemTime::now());
+        Effect::Redraw
+    }
+
     /// Whether Open with… is offered: one file carried.
     pub fn can_open_with(&self) -> bool {
         matches!(&self.selection[..], [p] if !p.folder && !p.app && !p.group)
@@ -155,7 +333,7 @@ mod tests {
     use super::super::tests::*;
     use super::super::{Action, Effect};
     use super::*;
-    use crate::model::mime::MimeDb;
+    use crate::model::{mime::MimeDb, place::Place};
     use std::fs;
 
     fn with_fixture() -> Fixture {
@@ -323,5 +501,204 @@ mod tests {
             Effect::None
         );
         assert!(f.state.open_with.is_some());
+    }
+
+    /// Type `text` letter by letter; hand over the index it asks for.
+    fn type_in(f: &mut Fixture, text: &str, now: SystemTime) {
+        for c in text.chars() {
+            let e = f.state.on_action(Action::Type(c.to_string()), now);
+            if let Effect::Index { roots, hidden } = e {
+                let entries = crate::model::search::index(&roots, hidden, 1000);
+                f.state.on_report(
+                    crate::worker::Report::Indexed {
+                        roots,
+                        hidden,
+                        entries: Arc::new(entries),
+                    },
+                    now,
+                );
+            }
+        }
+    }
+
+    fn hit_names(f: &Fixture) -> Vec<String> {
+        f.state
+            .search
+            .as_ref()
+            .map(|s| s.hits.iter().map(|h| h.name.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn typing_starts_search_and_asks_for_index() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let e = f.state.on_action(Action::Type("s".into()), now);
+        assert_eq!(
+            e,
+            Effect::Index {
+                roots: vec![f.home.path().to_path_buf()],
+                hidden: false,
+            }
+        );
+        let s = f.state.search.clone().unwrap();
+        assert_eq!(s.query, "s");
+        assert!(s.index.is_none());
+        // A second letter while it is gathered: no second index.
+        assert_eq!(
+            f.state.on_action(Action::Type("c".into()), now),
+            Effect::Redraw
+        );
+        // A stale index (other roots) is ignored.
+        f.state.on_report(
+            crate::worker::Report::Indexed {
+                roots: vec![PathBuf::from("/elsewhere")],
+                hidden: false,
+                entries: Arc::new(vec![]),
+            },
+            now,
+        );
+        assert!(f.state.search.as_ref().unwrap().index.is_none());
+        f.state.search = None;
+        type_in(&mut f, "school", now);
+        assert_eq!(hit_names(&f), ["School"]);
+        assert_eq!(
+            f.state.search.as_ref().unwrap().hits[0].trail,
+            "Home › Documents"
+        );
+        // A space alone never starts a search.
+        f.state.search = None;
+        assert_eq!(
+            f.state.on_action(Action::Type(" ".into()), now),
+            Effect::None
+        );
+        assert!(f.state.search.is_none());
+    }
+
+    #[test]
+    fn matches_light_and_others_dim() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        assert_eq!(
+            f.state.lit("Music"),
+            None,
+            "no search: nothing lit or dimmed"
+        );
+        type_in(&mut f, "MUS", now);
+        assert_eq!(f.state.lit("Music"), Some(true));
+        assert_eq!(f.state.lit("Documents"), Some(false));
+        assert_eq!(hit_names(&f), ["Music"]);
+    }
+
+    #[test]
+    fn enter_flies_to_folder() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        type_in(&mut f, "scho", now);
+        f.state.on_action(Action::Confirm, now);
+        assert!(f.state.search.is_none());
+        assert_eq!(
+            f.state.location.current(),
+            &Place::Folder(f.home.path().join("Documents/School"))
+        );
+        assert_eq!(f.state.location.names(), ["Home", "Documents", "School"]);
+    }
+
+    #[test]
+    fn enter_flies_to_file_s_folder_and_lights_it() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        type_in(&mut f, "notes", now);
+        assert_eq!(hit_names(&f), ["notes.txt"]);
+        f.state.on_action(Action::Confirm, now);
+        assert_eq!(
+            f.state.location.current(),
+            &Place::Folder(f.home.path().join("Documents"))
+        );
+        assert_eq!(
+            f.state.found,
+            Some(f.home.path().join("Documents/notes.txt"))
+        );
+        assert!(f.state.selection.is_empty(), "found, not picked up");
+        assert!(
+            f.state
+                .seen
+                .get(&f.home.path().join("Documents/notes.txt"))
+                .is_none()
+        );
+        // The next thing done lets the light go.
+        f.state.on_action(Action::Scroll(1.0), now);
+        assert!(f.state.found.is_some());
+        f.state.on_action(Action::Up, now + crate::state::ZOOM_TIME);
+        assert_eq!(f.state.found, None);
+    }
+
+    #[test]
+    fn arrows_choose_and_a_click_flies() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        fs::write(f.home.path().join("Music/todo list.md"), "").unwrap();
+        type_in(&mut f, "todo", now);
+        assert_eq!(hit_names(&f), ["todo.txt", "todo list.md"]);
+        f.state.on_action(Action::Next(1), now);
+        assert_eq!(f.state.search.as_ref().unwrap().chosen, 1);
+        f.state.on_action(Action::Next(1), now);
+        assert_eq!(f.state.search.as_ref().unwrap().chosen, 0, "wraps");
+        f.state.on_action(Action::Next(-1), now);
+        assert_eq!(f.state.search.as_ref().unwrap().chosen, 1);
+        f.state.on_action(Action::Fly(0), now);
+        assert_eq!(f.state.location.current(), &Place::Home);
+        assert_eq!(f.state.found, Some(f.home.path().join("todo.txt")));
+    }
+
+    #[test]
+    fn erase_and_escape() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        type_in(&mut f, "mu", now);
+        f.state.on_action(Action::Erase, now);
+        assert_eq!(f.state.search.as_ref().unwrap().query, "m");
+        f.state.on_action(Action::Erase, now);
+        assert!(f.state.search.is_none(), "nothing left: search ends");
+        type_in(&mut f, "mu", now);
+        f.state.on_action(Action::Escape, now);
+        assert!(f.state.search.is_none());
+        assert_eq!(
+            f.state.location.current(),
+            &Place::Home,
+            "Escape only ended it"
+        );
+        // Going somewhere else ends it too.
+        type_in(&mut f, "mu", now);
+        let i = folder_index(&mut f, "Downloads");
+        f.state.on_action(Action::Enter(i), now);
+        assert!(f.state.search.is_none());
+    }
+
+    #[test]
+    fn search_never_while_a_field_or_question_is_open() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::EmptySpot(10.0, 10.0), now);
+        assert!(f.state.bubble.is_some());
+        assert_eq!(
+            f.state.on_action(Action::Type("m".into()), now),
+            Effect::None
+        );
+        assert!(f.state.search.is_none());
+        f.state
+            .on_action(Action::Choose(crate::state::Choice::NewDrop), now);
+        f.state.on_action(Action::Type("m".into()), now);
+        assert!(f.state.search.is_none(), "the name field has the keyboard");
+        assert_eq!(f.state.typing.as_ref().unwrap().text, "m");
+    }
+
+    #[test]
+    fn hidden_shown_searches_hidden_names() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        f.state.on_action(Action::ToggleHidden, now);
+        type_in(&mut f, ".hid", now);
+        assert_eq!(hit_names(&f), [".hidden"]);
     }
 }

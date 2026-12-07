@@ -262,6 +262,7 @@ impl App {
                 }
                 self.redraw();
             }
+            Effect::Index { roots, hidden } => self.worker.index(roots, hidden),
             Effect::Copy(text) => {
                 spawn("wl-copy", &["--".into(), text]);
                 self.redraw();
@@ -307,6 +308,7 @@ impl App {
             Target::Control(c) => self.act(Action::Control(c)),
             Target::Reply(r) => self.act(Action::Reply(r)),
             Target::With(w) => self.act(Action::With(w)),
+            Target::Hit(k) => self.act(Action::Fly(k)),
             Target::Hidden => self.act(Action::ToggleHidden),
             Target::Field | Target::Block | Target::Outside => {}
             Target::Empty => self.act(Action::EmptySpot(self.pointer.0, self.pointer.1)),
@@ -368,17 +370,33 @@ impl App {
             return;
         }
         let asking = self.state.ask.is_some() || self.state.bubble.is_some();
+        let searching = self.state.search.is_some();
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => self.act(Action::Escape),
+            Key::Named(NamedKey::Backspace) if searching => self.act(Action::Erase),
             Key::Named(NamedKey::Backspace) if !asking => self.act(Action::Up),
             Key::Named(NamedKey::F2) if !asking => self.act(Action::Rename),
+            Key::Named(NamedKey::Enter) if searching => self.act(Action::Confirm),
             Key::Named(NamedKey::Enter) if !asking => {
                 if let Target::File(i) = scene::hit(&self.scene, self.pointer.0, self.pointer.1) {
                     self.act(Action::Open(i));
                 }
             }
+            Key::Named(NamedKey::ArrowDown | NamedKey::Tab) if searching => {
+                self.act(Action::Next(1))
+            }
+            Key::Named(NamedKey::ArrowUp) if searching => self.act(Action::Next(-1)),
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => {
                 self.act(Action::ToggleHidden)
+            }
+            // Plain typing is search (never renaming: spec §9).
+            _ if !ctrl && !self.mods.alt_key() && !self.mods.super_key() && !asking => {
+                if let Some(text) = &event.text
+                    && !text.is_empty()
+                    && !text.chars().any(char::is_control)
+                {
+                    self.act(Action::Type(text.to_string()));
+                }
             }
             _ => {}
         }
