@@ -3,6 +3,7 @@
 pub mod apps;
 pub mod glow;
 pub mod layout;
+pub mod mime;
 pub mod ops;
 pub mod place;
 pub mod recent;
