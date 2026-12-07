@@ -33,11 +33,11 @@ float ell(vec2 p, vec2 r) {
     return (k - 1.0) / max(length(g), 1e-4);
 }
 
-// The halo of something new, outside its edge: a soft sapphire light,
+// The halo of something new, outside its edge: a soft golden light,
 // not a darker shadow (a grey one couldn't be told from the shadow).
-const vec3 GLOW_RGB = vec3(0.16, 0.42, 0.96);
+const vec3 GLOW_RGB = vec3(0.98, 0.72, 0.18);
 float halo(float d) {
-    return glow * pulse * 0.55 * (1.0 - smoothstep(0.0, 24.0, d)) * step(0.0, d);
+    return glow * pulse * 0.75 * (1.0 - smoothstep(0.0, 24.0, d)) * step(0.0, d);
 }
 
 
