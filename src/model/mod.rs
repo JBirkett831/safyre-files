@@ -8,6 +8,7 @@ pub mod layout;
 pub mod mime;
 pub mod openwith;
 pub mod ops;
+pub mod peek;
 pub mod place;
 pub mod recent;
 pub mod search;

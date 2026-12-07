@@ -14,6 +14,7 @@ glow = "0.16"
 fontdue = "0.9.5"
 resvg = "0.45"
 png = "0.17"
+zune-jpeg = "0.4"
 anyhow = "1"
 rustix = { version = "1", features = ["fs", "stdio", "process"] }
 zbus = "5"
