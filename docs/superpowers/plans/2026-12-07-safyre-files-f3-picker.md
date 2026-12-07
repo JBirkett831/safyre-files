@@ -53,29 +53,70 @@ data/org.freedesktop.impl.portal.desktop.safyre.service, data/safyre.portal
 ```
 
 ### Task 1: Mime types and filters
-- [ ] tests: `glob_matches_star_question_class`, `globs2_case_insensitive_unless_cs`, `mime_wildcard_alias_subclass`, `filter_any_rule_matches`, `unknown_type_only_matches_octet_stream`. Implement; gate; commit `feat: file type filters (globs and mime types)`.
+- [x] tests: `glob_matches_star_question_class`, `globs2_case_insensitive_unless_cs`, `mime_wildcard_alias_subclass`, `filter_any_rule_matches`, `unknown_type_only_matches_octet_stream`. Implement; gate; commit `feat: file type filters (globs and mime types)`.
 
 ### Task 2: The request and the answer
-- [ ] tests: `pick_round_trips_through_lines` (non-UTF-8 paths, newlines in titles), `answer_round_trips`, `garbage_answer_is_an_error`, `file_uri_percent_encodes`, `save_suggestion_installers_to_applications`, `save_suggestion_current_file_wins`, `save_files_never_name_an_existing_file`, `choices_answered_with_defaults`. Commit `feat: picker requests, answers and file URIs`.
+- [x] tests: `pick_round_trips_through_lines` (non-UTF-8 paths, newlines in titles), `answer_round_trips`, `garbage_answer_is_an_error`, `file_uri_percent_encodes`, `save_suggestion_installers_to_applications`, `save_suggestion_current_file_wins`, `save_files_never_name_an_existing_file`, `choices_answered_with_defaults`. Commit `feat: picker requests, answers and file URIs`.
 
 ### Task 3: Portal options
-- [ ] tests: `open_options_parsed`, `folder_and_multiple`, `current_filter_alone_applies`, `current_filter_matched_into_list`, `byte_paths_strip_nul`, `wrong_types_ignored`, `results_have_uris_filter_choices`. Commit `feat: read portal options, build portal results`.
+- [x] tests: `open_options_parsed`, `folder_and_multiple`, `current_filter_alone_applies`, `current_filter_matched_into_list`, `byte_paths_strip_nul`, `wrong_types_ignored`, `results_have_uris_filter_choices`. Commit `feat: read portal options, build portal results`.
 
 ### Task 4: The D-Bus service
-- [ ] tests (tests/portal.rs, private bus): `open_file_answers_uris`, `save_file_passes_name_and_suggestion`, `save_files_answers_one_uri_per_file`, `cancel_is_response_1`, `close_ends_with_2_and_kills_the_picker`, `two_requests_at_once`, `request_object_gone_after_answer`, `process_picker_speaks_the_line_protocol`, `broken_picker_is_response_2`. `main.rs --portal`. Commit `feat: the file chooser portal service`.
+- [x] tests (tests/portal.rs, private bus): `open_file_answers_uris`, `save_file_passes_name_and_suggestion`, `save_files_answers_one_uri_per_file`, `cancel_is_response_1`, `close_ends_with_2_and_kills_the_picker`, `two_requests_at_once`, `request_object_gone_after_answer`, `process_picker_speaks_the_line_protocol`, `broken_picker_is_response_2`. `main.rs --portal`. Commit `feat: the file chooser portal service`.
 
 ### Task 5: Picker state
-- [ ] tests: `open_starts_on_recent`, `save_starts_on_suggestion_with_name`, `single_pick_replaces`, `multiple_picks`, `folder_mode_hides_files_and_picks_drops`, `choose_folder_with_nothing_picked_is_here`, `accept_needs_a_pick`, `save_asks_before_existing`, `save_refuses_folder_name`, `save_in_recent_refused`, `filter_hides_files_and_cycles`, `cancel_and_escape`, `nothing_moves_in_the_picker`, `double_click_chooses`. Commit `feat: picker mode`.
+- [x] tests: `open_starts_on_recent`, `save_starts_on_suggestion_with_name`, `single_pick_replaces`, `multiple_picks`, `folder_mode_hides_files_and_picks_drops`, `choose_folder_with_nothing_picked_is_here`, `accept_needs_a_pick`, `save_asks_before_existing`, `save_refuses_folder_name`, `save_in_recent_refused`, `filter_hides_files_and_cycles`, `cancel_and_escape`, `nothing_moves_in_the_picker`, `double_click_chooses`. Commit `feat: picker mode`.
 
 ### Task 6: Picker scene, window and keys
-- [ ] tests: `picker_pill_inside_oval_with_controls`, `overwrite_question_is_modal`, `no_put_in_or_cluster_in_picker`. app.rs `run_picker`, `--pick`. Offscreen shots (Open on Recent, folder, Save with name, overwrite question). Commit `feat: the picker window`.
+- [x] tests: `picker_pill_inside_oval_with_controls`, `overwrite_question_is_modal`, `no_put_in_or_cluster_in_picker`. app.rs `run_picker`, `--pick`. Offscreen shots (Open on Recent, folder, Save with name, overwrite question). Commit `feat: the picker window`.
 
 ### Task 7: Packaging
-- [ ] safyre-files: `data/*.service`, `data/safyre.portal`; safyre-os: spec %install/%files (pin untouched), `config/portals/meniscus-portals.conf` in safyre-session + bats test. Commits in both repos.
+- [x] safyre-files: `data/*.service`, `data/safyre.portal`; safyre-os: spec %install/%files (pin untouched), `config/portals/meniscus-portals.conf` in safyre-session + bats test. Commits in both repos.
 
 ### Task 8: Review
-- [ ] Fresh-eyes review (portal conformance, Request lifetime, concurrency, closed window, sandboxed apps); fixes red-first; progress notes + ledger.
+- [x] Fresh-eyes review (portal conformance, Request lifetime, concurrency, closed window, sandboxed apps); fixes red-first; progress notes + ledger.
 
 ---
 
 ## Progress notes
+
+Tasks 1–8 done 2026-12-07 (owner asked for no questions and no testing by them). Committed locally on main in both repos, not pushed. The safyre-os package pin is unchanged: it needs bumping to a safyre-files commit with `data/` before the package builds.
+
+What the owner should try on the Mac (F3 check), in the meniscus session after installing both packages: in Firefox (or any portal-aware app; Firefox needs `widget.use-xdg-desktop-portal.file-picker = 1`), File › Open → the picker drop opens on Recent; click a bead, Choose. Save a page → opens in Downloads with the name ready, type, Enter; save an `.AppImage`/`.rpm` → opens in Applications; save over an existing file → "already there" Replace it / Don't. Claude's app "choose a folder" → Recent, click a drop's name, Choose (or Choose with nothing picked = the drop you're in). Close the picker window → the app sees "cancelled".
+
+Ledger:
+
+```
+# SDD ledger — plan: /home/safyre/safyre-files/docs/superpowers/plans/2026-12-07-safyre-files-f3-picker.md
+Pre-flight: spec §6, §7, §8, §10, §11, §12 read; F1/F2 code read (state, scene, app). xdg-desktop-portal 1.22 on this Mac; its impl FileChooser XML read (no properties, three methods). safyre-session ships no portals conf today: xdg-desktop-portal falls back to gtk ("last-resort fallback") for meniscus.
+Ruling: work on main in ~/safyre-files and ~/safyre-os, small commits, no push — coordinator's instruction.
+Ruling (Claude's call): two processes of one binary — `--portal` (D-Bus, no window) starts one `--pick` child per request (request on stdin, answer on stdout). Two requests never wait on each other, Close = kill the child, a crashed picker is response 2, and the service never links the GUI event loop.
+Ruling (Claude's call): the test picker is a `Picker` passed through the library (`serve_on`), so no flag, env var or bus call can switch production to it. Integration tests run their own dbus-daemon with a config without service dirs (nothing activated) and skip if there is none.
+Task 1: complete (commit 5569adc). TDD deviation: tests written with the code, run once: 1 real failure (".C" case-sensitive glob must win over "*.c") fixed. Mime from shared-mime-info globs2/aliases/subclasses, names only, no content sniffing.
+Task 2: complete (commit adc05a9, 8 tests passed on first run — written alongside the code).
+Task 3: complete (commit f1ac1bf, 7 tests). Ruling (Claude's call): `choices` are answered with their defaults (never shown); `modal` and `parent_window` ignored; `current_filter` alone applies unconditionally, an unlisted one is added to the list.
+Task 4: complete (commit b098697, 10 integration tests). TDD deviation: service written before its tests; mutation check instead — kill_on_drop(false) fails close_ends_with_2_and_kills_the_picker, not removing the Request object fails request_object_gone_after_answer.
+Task 4: Ruling (Claude's call): Request.Close → response 2 (the interaction ended another way), the picker process is killed.
+Task 5: complete (commit dcd054f, 20 state tests; red: 10 failed on test bugs — zoom timing, Recent rolls files up to their top folder).
+Task 5: Ruling (Claude's call): Save opens where current_file is, else ~/Applications for .AppImage/.flatpakref/.rpm (made if missing — the spec's real folder), else ~/Downloads (Home if none); current_folder ignored. SaveFiles opens the same way by its first file's name.
+Task 5: Ruling (Claude's call): in the picker Home shows Recent, Downloads, Applications (= the real ~/Applications, only if it exists) and the folders; no Trash. Folder pickers show only drops. Nothing moves (no bubble, put-in, rename, Trash).
+Task 5: Ruling (Claude's call): Open — click bead = pick (only one unless multiple), double-click = choose it; a drop's name zooms in. Folder — a drop's name picks it; Choose with nothing picked = the drop you're in (not Recent). Save — click a bead = take its name; double-click = save over it (asks). Esc lets go of what is picked, then cancels.
+Task 5: Ruling (Claude's call): Save never writes; an existing name asks "“x” is already there — Replace it / Don't" (a dangling link too); a folder's name is refused; Recent/Trash refuse; unwritable folder refused. SaveFiles never names an existing file (" (2)" like Keep both).
+Task 6: complete (commit 230e0f7, 4 scene tests). Pill at the bottom of the oval: name field or what is chosen; "Show: <filter>" (only with 2+ filters) · Cancel · Choose/Save (accept_label without GTK's "_"); the app's title above it. Closing the window = Cancelled.
+Task 6: offscreen shots (temporary env hook in run_picker, removed before commit; temp HOME): Open on Recent, Save in Downloads with "kitten photo.png|", Save of an AppImage in Applications, overwrite question, folder picker with "projects" picked, Open Images filter with 2 chosen (real shared-mime-info: image/* matched .png and .jpg).
+Task 6: end to end on a private bus: real `safyre-files --portal` inside meniscus offscreen; gdbus SaveFile → picker window with the title; with the hook auto-confirming → (0, uris, choices). Then the real /usr/libexec/xdg-desktop-portal on the private bus with XDG_CURRENT_DESKTOP=meniscus and our .portal + meniscus-portals.conf: "Using safyre.portal for org.freedesktop.impl.portal.FileChooser (interface specific config)"; a host app's OpenFile(directory) opened the folder picker; SaveFile through the frontend answered Response (0, uris, choices).
+Task 6: found while testing: gdbus mangles a bytestring array argument ([b'cat.png', b'new.txt'] arrives as garbage, seen in dbus-monitor) — gdbus's bug, not ours; zbus tests cover real aay.
+Task 7: complete (safyre-files 325c633; safyre-os 408350b). safyre-files spec: Requires xdg-desktop-portal, installs safyre.portal + D-Bus service file; Release/changelog left for the pin bump. safyre-session 0.1.0-4: meniscus-portals.conf — FileChooser=safyre;gtk; ScreenCast/Screenshot=wlr; default=gtk. bats: tests/package/files.bats (new), session.bats (+1). make lint clean. Package tests not run (podman build needs the pin bump).
+Task 7: Ruling (Claude's call): ScreenCast/Screenshot routed to wlr explicitly — the session Requires xdg-desktop-portal-wlr for screen sharing, but without a conf wlr's UseIn never matched meniscus; everything else stays gtk as today.
+Review (self, fresh eyes): 1 important fixed red-first, notes below.
+Review: fixed IMPORTANT a D-Bus-activated --portal lived for the whole user session with the environment it started with (stale WAYLAND_DISPLAY after switching meniscus ↔ Plasma) and the old binary after an update — now leaves after 2 min idle, never with a request open; object exported before the name is taken — leaves_when_idle_but_never_mid_request RED (didn't compile) → GREEN. Commit c5c6eef.
+Review: conformance — handle exported as org.freedesktop.impl.portal.Request for the picker's lifetime and removed on every ending; Close / unknown handle harmless; responses 0/1/2; results uris (as, file:// percent-encoded), choices (a(ss)), current_filter ((sa(us))) only when filters were offered. Verified by tests and through the real frontend.
+Review: sandboxed apps — nothing needed in the backend: xdg-desktop-portal registers the returned host paths with the document portal for Flatpak/Snap callers (needs xdg-document-portal, which comes with xdg-desktop-portal). Untested here (no Flatpak test app). current_file from a sandbox may be a /run/user/…/doc path; Save then opens in that folder.
+Minor (deferred): no wire to the app's window (xdg-foreign, spec §8: later meniscus change); the picker is a separate drop.
+Minor (deferred): "Show: filter" cycles; there is no "All files" unless the app offers one.
+Minor (deferred): accept_label drops every "_" (GTK mnemonics), also a literal one.
+Minor (deferred): Recent in Save mode can't be saved into; double-click on a Recent bead in Save asks for a drop instead of saving next to it.
+Minor (deferred): a Request object whose D-Bus call was dropped mid-way (connection lost) stays exported until the service leaves.
+Untested: real clicks/keys in the picker (offscreen can't click; state + scene tests cover them), a Flatpak caller (document portal), Firefox/Electron/Claude's app on the Mac, the RPM build (pin not bumped), D-Bus activation from the .service file (the tests start the service themselves).
+Final: suite 231 + 12 integration passed, 2 ignored; gate clean.
+```
