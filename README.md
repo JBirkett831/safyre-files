@@ -1,0 +1,26 @@
+# Safyre Files
+
+The file manager of [Safyre OS](https://github.com/JBirkett831/safyre-os):
+folders are water drops holding drops, files are beads. You zoom into a
+folder by clicking it, and every folder you came through stays as a ring
+around you, so you always know where you are. New things glow for three
+days. Recent shows what was made or changed lately anywhere in your home
+folder, and Applications holds every app on the computer.
+
+Design: `docs/` in safyre-os, `specs/2026-12-07-safyre-files-design.md`.
+
+## Use
+
+    safyre-files [FOLDER]
+
+- click a drop: go into that folder; click a ring: go back out to it
+- double-click a bead (or Enter on it): open it
+- Backspace / Esc: one folder out; Ctrl+H: show hidden files
+- scroll: more of a big folder
+
+## Build
+
+    cargo build --release
+
+Needs a Wayland session with OpenGL ES 3, and the Inter font
+(`rsms-inter-fonts`) for its names. MIT licensed.
