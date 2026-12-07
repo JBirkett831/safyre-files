@@ -151,14 +151,20 @@ impl Trash {
 
     /// The original names of a few things in the Trash (no order), reading
     /// only that many info files: for the Trash drop at Home.
-    pub fn peek(&self, n: usize) -> Vec<String> {
+    pub fn peek(&self, n: usize) -> Vec<crate::model::tree::Inner> {
         let Ok(read) = fs::read_dir(self.files()) else {
             return Vec::new();
         };
         read.flatten()
             .take(n)
-            .filter_map(|e| self.trashed(&e.path()))
-            .map(|t| t.name)
+            .filter_map(|e| {
+                let folder = fs::symlink_metadata(e.path()).is_ok_and(|m| m.is_dir());
+                self.trashed(&e.path()).map(|t| crate::model::tree::Inner {
+                    name: t.name,
+                    folder,
+                    icon: None,
+                })
+            })
             .collect()
     }
 

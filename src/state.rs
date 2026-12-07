@@ -17,7 +17,7 @@ use crate::{
         recent,
         seen::Seen,
         trash::Trash,
-        tree::{Kind, list_dir, peek_names},
+        tree::{Inner, Kind, list_dir, peek_inside},
     },
     portal::pick::Answer,
     worker::{AppJob, Report},
@@ -53,6 +53,8 @@ pub struct Shown {
     pub glow: f32,
     /// Folders: the first few names inside (or a Recent item's trail).
     pub peek: Vec<String>,
+    /// Folders: the first few things inside, drawn small in the drop.
+    pub inside: Vec<Inner>,
     /// Folders: where clicking it goes.
     pub place: Option<Place>,
     /// Apps: index into the app list.
@@ -266,7 +268,7 @@ fn file_name(p: &Path) -> String {
 }
 
 /// Names shown in a folder drop.
-const PEEK: usize = 4;
+const PEEK: usize = 5;
 
 const APPS_STAY: &str = "Apps stay in Applications";
 const TRASH_FIXED: &str = "Things in the Trash can't be changed";
@@ -495,6 +497,7 @@ impl State {
                         name: file_name(&item.path),
                         glow: glow(item.when, self.seen.get(&item.path), now),
                         peek: vec![item.trail.clone()],
+                        inside: vec![],
                         place: (item.kind == Kind::Folder)
                             .then(|| Place::Folder(item.path.clone())),
                         path: Some(item.path),
@@ -524,6 +527,7 @@ impl State {
                         name: t.name,
                         glow: 0.0,
                         peek: vec![from],
+                        inside: vec![],
                         place: folder.then(|| Place::Folder(t.path.clone())),
                         path: Some(t.path),
                         app: None,
@@ -571,6 +575,7 @@ impl State {
                     name: e.name,
                     path: Some(e.path),
                     peek: vec![],
+                    inside: vec![],
                     place: None,
                     app: None,
                     fixed: false,
@@ -591,11 +596,12 @@ impl State {
                 )
             })
             .unwrap_or(0.0);
-        let peek = peek_names(&path, self.show_hidden, PEEK);
+        let inside = peek_inside(&path, self.show_hidden, PEEK);
         Shown {
             name,
             glow: own.max(folder_glow(&path, &self.seen, now)),
-            peek,
+            peek: inside.iter().map(|i| i.name.clone()).collect(),
+            inside,
             place: Some(Place::Folder(path.clone())),
             path: Some(path),
             app: None,
@@ -618,6 +624,15 @@ impl State {
                 .iter()
                 .take(PEEK)
                 .map(|i| file_name(&i.path))
+                .collect(),
+            inside: items
+                .iter()
+                .take(PEEK)
+                .map(|i| Inner {
+                    name: file_name(&i.path),
+                    folder: i.kind == Kind::Folder,
+                    icon: None,
+                })
                 .collect(),
             place: Some(Place::Recent),
             app: None,
@@ -645,6 +660,21 @@ impl State {
                 .take(PEEK)
                 .map(|s| s.name.clone())
                 .collect(),
+            inside: c
+                .folders
+                .iter()
+                .map(|s| (s, true))
+                .chain(c.files.iter().map(|s| (s, false)))
+                .take(PEEK)
+                .map(|(s, folder)| Inner {
+                    name: s.name.clone(),
+                    folder,
+                    icon: s
+                        .app
+                        .and_then(|i| self.apps.get(i))
+                        .and_then(|a| a.icon.clone()),
+                })
+                .collect(),
             place: Some(Place::Applications),
             app: None,
             fixed: true,
@@ -658,7 +688,8 @@ impl State {
         let fixed = |name: String, path: PathBuf| Shown {
             name,
             glow: 0.0,
-            peek: peek_names(&path, self.show_hidden, PEEK),
+            peek: vec![],
+            inside: peek_inside(&path, self.show_hidden, PEEK),
             place: Some(Place::Folder(path.clone())),
             path: Some(path),
             app: None,
@@ -679,7 +710,8 @@ impl State {
             name: "Trash".into(),
             path: None,
             glow: 0.0,
-            peek: self.trash.peek(PEEK),
+            peek: vec![],
+            inside: self.trash.peek(PEEK),
             place: Some(Place::Trash),
             app: None,
             fixed: true,

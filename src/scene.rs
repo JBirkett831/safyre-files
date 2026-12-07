@@ -261,6 +261,58 @@ fn label(
     }
 }
 
+/// What a folder holds, drawn small under its name: tiny drops for
+/// folders, tiny beads for files (apps with their icons). Three in the
+/// upper row, two in the lower, each row centred so it stays inside the
+/// drop's oval.
+fn minis(
+    items: &mut Vec<Item>,
+    inside: &[crate::model::tree::Inner],
+    x: f32,
+    y: f32,
+    dw: f32,
+    dh: f32,
+    alpha: f32,
+) {
+    let cell = dw * 0.2;
+    let gap = dw * 0.05;
+    let rows = [(y + dh * 0.1, 3), (y + dh * 0.34, 2)];
+    let mut rest = inside;
+    for (ry, cap) in rows {
+        let n = rest.len().min(cap);
+        if n == 0 {
+            break;
+        }
+        let (row, more) = rest.split_at(n);
+        rest = more;
+        let span = n as f32 * cell + (n - 1) as f32 * gap;
+        for (k, inner) in row.iter().enumerate() {
+            let mx = x - span / 2.0 + cell / 2.0 + k as f32 * (cell + gap);
+            items.push(if inner.folder {
+                Item::Drop {
+                    x: mx,
+                    y: ry,
+                    w: cell,
+                    h: cell * 0.82,
+                    glow: 0.0,
+                    selected: false,
+                    alpha: alpha * 0.9,
+                }
+            } else {
+                Item::Bead {
+                    x: mx,
+                    y: ry,
+                    r: cell * 0.3,
+                    glow: 0.0,
+                    icon: inner.icon.clone(),
+                    selected: false,
+                    alpha: alpha * 0.9,
+                }
+            });
+        }
+    }
+}
+
 pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
     let mut scene = Scene::default();
     let (cx, cy) = (w / 2.0, h / 2.0);
@@ -454,14 +506,25 @@ pub fn build(state: &mut State, w: f32, h: f32, now: SystemTime) -> Scene {
                     0.07,
                     alpha,
                 ));
-                for (i, line) in f.peek.iter().enumerate() {
-                    let ly = top + (15.0 + 12.0 * i as f32) * scale;
-                    if ly > y + dh * 0.3 {
-                        break;
+                if f.inside.is_empty() {
+                    for (i, line) in f.peek.iter().enumerate() {
+                        let ly = top + (15.0 + 12.0 * i as f32) * scale;
+                        if ly > y + dh * 0.3 {
+                            break;
+                        }
+                        scene.items.push(label(
+                            x,
+                            ly,
+                            line,
+                            PEEK_SIZE,
+                            scale,
+                            dw * 0.7,
+                            0.55,
+                            alpha,
+                        ));
                     }
-                    scene
-                        .items
-                        .push(label(x, ly, line, PEEK_SIZE, scale, dw * 0.7, 0.55, alpha));
+                } else {
+                    minis(&mut scene.items, &f.inside, x, y, dw, dh, alpha);
                 }
                 scene.targets.push((
                     Area::Rect {
@@ -1388,7 +1451,8 @@ mod tests {
             .items
             .iter()
             .filter_map(|i| match i {
-                Item::Drop { x, y, .. } => Some((*x, *y)),
+                // Not the tiny ones drawn inside a drop.
+                Item::Drop { x, y, w, .. } if *w > 40.0 => Some((*x, *y)),
                 _ => None,
             })
             .collect();
@@ -1406,11 +1470,54 @@ mod tests {
             .items
             .iter()
             .find_map(|i| match i {
-                Item::Bead { x, y, .. } => Some((*x, *y)),
+                Item::Bead { x, y, r, .. } if *r >= BEAD_R => Some((*x, *y)),
                 _ => None,
             })
             .unwrap();
         assert_eq!(hit(&scene, x, y), Target::File(0));
+    }
+
+    #[test]
+    fn folder_drop_shows_what_is_inside_small() {
+        let d = home();
+        std::fs::write(d.path().join("Documents/notes.txt"), "").unwrap();
+        let mut s = state(d.path());
+        let scene = build(&mut s, W, H, settled());
+        let docs = s
+            .contents(settled())
+            .folders
+            .iter()
+            .position(|f| f.name == "Documents")
+            .unwrap();
+        let ((x, y), (w, h)) = scene
+            .targets
+            .iter()
+            .find_map(|(a, t)| match (a, t) {
+                (Area::Rect { x, y, w, h }, Target::Folder(i)) if *i == docs => {
+                    Some(((*x, *y), (*w, *h)))
+                }
+                _ => None,
+            })
+            .unwrap();
+        let inside = |px: f32, py: f32| px > x && px < x + w && py > y && py < y + h;
+        let tiny_drops = scene
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Drop { x, y, w, .. } if *w < 40.0 && inside(*x, *y)))
+            .count();
+        let tiny_beads = scene
+            .items
+            .iter()
+            .filter(|i| matches!(i, Item::Bead { x, y, r, .. } if *r < BEAD_R && inside(*x, *y)))
+            .count();
+        assert_eq!((tiny_drops, tiny_beads), (1, 1));
+        // No names listed in it any more.
+        assert!(
+            !scene
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Label { text, .. } if text == "notes.txt"))
+        );
     }
 
     #[test]

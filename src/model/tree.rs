@@ -111,7 +111,17 @@ fn home_born() -> Option<&'static (PathBuf, SystemTime)> {
 
 /// The first `n` names in `dir` (folders first, then files, ignoring case),
 /// without reading each entry's details: for a folder drop's peek.
-pub fn peek_names(dir: &Path, show_hidden: bool, n: usize) -> Vec<String> {
+/// One thing seen inside a folder drop, drawn small: a tiny drop for a
+/// folder, a tiny bead for a file (an app's with its icon).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Inner {
+    pub name: String,
+    pub folder: bool,
+    pub icon: Option<String>,
+}
+
+/// The first `n` things in `dir`, folders first, by name.
+pub fn peek_inside(dir: &Path, show_hidden: bool, n: usize) -> Vec<Inner> {
     let Ok(read) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -135,7 +145,23 @@ pub fn peek_names(dir: &Path, show_hidden: bool, n: usize) -> Vec<String> {
         a.0.cmp(&b.0)
             .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
     });
-    names.into_iter().take(n).map(|(_, n)| n).collect()
+    names
+        .into_iter()
+        .take(n)
+        .map(|(file, name)| Inner {
+            name,
+            folder: !file,
+            icon: None,
+        })
+        .collect()
+}
+
+/// Just the names of [`peek_inside`].
+pub fn peek_names(dir: &Path, show_hidden: bool, n: usize) -> Vec<String> {
+    peek_inside(dir, show_hidden, n)
+        .into_iter()
+        .map(|i| i.name)
+        .collect()
 }
 
 /// `name` cut to `max_chars`, ending in "…" when cut. Newlines become spaces.
@@ -256,6 +282,11 @@ mod tests {
         fs::write(d.path().join("b.txt"), "").unwrap();
         assert_eq!(peek_names(d.path(), false, 2), ["Zed", "a.txt"]);
         assert!(peek_names(&d.path().join("missing"), false, 4).is_empty());
+        let kinds: Vec<bool> = peek_inside(d.path(), false, 3)
+            .iter()
+            .map(|i| i.folder)
+            .collect();
+        assert_eq!(kinds, [true, false, false]);
     }
 
     #[test]

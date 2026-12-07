@@ -77,6 +77,7 @@ impl State {
             path: None,
             glow: glow(a.born, self.seen.get(&a.file), now),
             peek: vec![],
+            inside: vec![],
             place: None,
             app: Some(i),
             fixed: false,
@@ -108,6 +109,15 @@ impl State {
                             .iter()
                             .take(PEEK)
                             .map(|(_, a)| a.name.clone())
+                            .collect(),
+                        inside: apps
+                            .iter()
+                            .take(PEEK)
+                            .map(|(_, a)| crate::model::tree::Inner {
+                                name: a.name.clone(),
+                                folder: false,
+                                icon: a.icon.clone(),
+                            })
                             .collect(),
                         place: Some(Place::AppGroup(g.name.clone())),
                         app: None,
@@ -153,6 +163,7 @@ impl State {
                 name: e.name,
                 path: Some(e.path),
                 peek: vec![],
+                inside: vec![],
                 place: None,
                 app: None,
                 fixed: false,
