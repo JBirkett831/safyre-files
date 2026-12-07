@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use super::trash::Trash;
+
 /// Rename `from` to `to`, failing with `AlreadyExists` if `to` exists
 /// (plain `rename(2)` would silently replace a file or an empty folder).
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
@@ -229,6 +231,250 @@ pub fn inside(dir: &Path, item: &Path) -> bool {
     dir.starts_with(real_place(item))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Move,
+    Copy,
+    /// Throw away into the Trash (items' `dir` and `name` unused).
+    Trash,
+}
+
+/// The answer to "it's already there".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clash {
+    /// The old one goes to the Trash.
+    Replace,
+    KeepBoth,
+    Skip,
+}
+
+/// One thing to place: `src` becomes `dir/name`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub src: PathBuf,
+    pub dir: PathBuf,
+    pub name: OsString,
+    /// What to do if `dir/name` exists (asked before the job starts).
+    pub clash: Option<Clash>,
+}
+
+impl Item {
+    /// `src` into `dir` under its own name.
+    pub fn new(src: PathBuf, dir: PathBuf) -> Item {
+        let name = src.file_name().unwrap_or_default().to_os_string();
+        Item {
+            src,
+            dir,
+            name,
+            clash: None,
+        }
+    }
+
+    pub fn target(&self) -> PathBuf {
+        self.dir.join(&self.name)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub mode: Mode,
+    pub items: Vec<Item>,
+    /// "As one drop": this folder is made first (it must not exist).
+    pub make_dir: Option<PathBuf>,
+    /// Where replaced and thrown-away things go.
+    pub trash: Trash,
+    /// Copy-then-delete even within one filesystem (tests).
+    pub force_copy: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Outcome {
+    /// Placed: (from, to).
+    pub done: Vec<(PathBuf, PathBuf)>,
+    /// Skipped, or already where they were meant to go.
+    pub skipped: Vec<PathBuf>,
+    /// Not touched because the job stopped.
+    pub left: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
+/// Whether `a` and `b` are the very same thing on disk (links not followed).
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+fn exists(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+}
+
+fn is_dir(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+}
+
+fn shown(p: &OsStr) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// The items whose target is taken: something is there already (other
+/// than the item itself, when moving), or an earlier item goes there.
+pub fn plan_clashes(mode: Mode, items: &[Item]) -> Vec<usize> {
+    if mode == Mode::Trash {
+        return Vec::new();
+    }
+    let mut taken: Vec<PathBuf> = Vec::new();
+    let mut clashes = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let target = item.target();
+        let there = exists(&target) && !(mode == Mode::Move && same_file(&item.src, &target));
+        if there || taken.contains(&target) {
+            clashes.push(i);
+        }
+        taken.push(target);
+    }
+    clashes
+}
+
+/// Refuse what can never work: a folder into itself or its own child, the
+/// Trash into the Trash.
+pub fn check(job: &Job) -> Result<(), String> {
+    for item in &job.items {
+        let name = shown(item.src.file_name().unwrap_or_default());
+        match job.mode {
+            Mode::Move | Mode::Copy => {
+                // The folder the item lands in, or (for a drop still to be
+                // made) the folder that will hold it.
+                let mut dir = item.dir.as_path();
+                while !dir.exists() {
+                    match dir.parent() {
+                        Some(p) => dir = p,
+                        None => break,
+                    }
+                }
+                if is_dir(&item.src) && inside(dir, &item.src) {
+                    return Err(format!("Can't put {name} inside itself"));
+                }
+            }
+            Mode::Trash => {
+                if inside(job.trash.root(), &item.src) {
+                    return Err(format!("Can't throw {name} away: the Trash is in it"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Do the job, one item after another, stopping at the first error.
+/// `progress` gets 0..=1.
+pub fn run(job: &Job, progress: &mut dyn FnMut(f32)) -> Outcome {
+    let mut out = Outcome::default();
+    let all = || job.items.iter().map(|i| i.src.clone()).collect::<Vec<_>>();
+    if let Err(e) = check(job) {
+        out.left = all();
+        out.error = Some(e);
+        return out;
+    }
+    if let Some(dir) = &job.make_dir
+        && let Err(e) = fs::create_dir(dir)
+    {
+        out.left = all();
+        out.error = Some(if e.kind() == io::ErrorKind::AlreadyExists {
+            format!(
+                "There's already a {} here",
+                shown(dir.file_name().unwrap_or_default())
+            )
+        } else {
+            format!("Couldn't make {}: {e}", dir.display())
+        });
+        return out;
+    }
+    let n = job.items.len().max(1) as f32;
+    progress(0.0);
+    for (i, item) in job.items.iter().enumerate() {
+        let base = i as f32 / n;
+        let mut total: Option<u64> = None;
+        let mut got = 0u64;
+        let mut bytes = |b: u64| {
+            let all = *total.get_or_insert_with(|| tree_size(&item.src).max(1));
+            got += b;
+            progress(base + (got as f32 / all as f32).min(1.0) / n);
+        };
+        match one(job, item, &mut bytes) {
+            Ok(Some(to)) => out.done.push((item.src.clone(), to)),
+            Ok(None) => out.skipped.push(item.src.clone()),
+            Err(e) => {
+                let verb = match job.mode {
+                    Mode::Move => "move",
+                    Mode::Copy => "copy",
+                    Mode::Trash => "throw away",
+                };
+                out.error = Some(format!(
+                    "Couldn't {verb} {}: {e}",
+                    shown(item.src.file_name().unwrap_or_default())
+                ));
+                out.left = job.items[i..].iter().map(|i| i.src.clone()).collect();
+                return out;
+            }
+        }
+        progress((i + 1) as f32 / n);
+    }
+    progress(1.0);
+    out
+}
+
+/// Place one item: where it went, or None when skipped / already there.
+fn one(job: &Job, item: &Item, bytes: &mut dyn FnMut(u64)) -> io::Result<Option<PathBuf>> {
+    let now = std::time::SystemTime::now();
+    if job.mode == Mode::Trash {
+        return job.trash.put(&item.src, now, bytes).map(Some);
+    }
+    let mut target = item.target();
+    if exists(&target) {
+        if job.mode == Mode::Move && same_file(&item.src, &target) {
+            return Ok(None);
+        }
+        match item.clash {
+            None => {
+                return Err(io::Error::other(format!(
+                    "{} appeared there meanwhile",
+                    shown(&item.name)
+                )));
+            }
+            Some(Clash::Skip) => return Ok(None),
+            Some(Clash::KeepBoth) => {
+                target = item
+                    .dir
+                    .join(free_name(&item.dir, &item.name, is_dir(&item.src)));
+            }
+            Some(Clash::Replace) => {
+                if same_file(&item.src, &target) {
+                    return Ok(None);
+                }
+                if real_place(&item.src).starts_with(real_place(&target)) {
+                    return Err(io::Error::other(format!(
+                        "it's inside the {} it would replace",
+                        shown(&item.name)
+                    )));
+                }
+                job.trash.put(&target, now, &mut |_| {})?;
+            }
+        }
+    }
+    match job.mode {
+        Mode::Move => {
+            move_to(&item.src, &target, job.force_copy, bytes)?;
+            job.trash.forget(&item.src);
+        }
+        Mode::Copy => copy_to(&item.src, &target, bytes)?,
+        Mode::Trash => unreachable!(),
+    }
+    Ok(Some(target))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -436,5 +682,277 @@ pub(crate) mod tests {
         move_to(&a, &to, false, &mut none).unwrap();
         assert!(!a.exists());
         assert_eq!(fs::read_to_string(to.join("b/c.txt")).unwrap(), "deep");
+    }
+
+    // ---- jobs ----
+
+    struct Place {
+        d: tempfile::TempDir,
+        trash: Trash,
+    }
+
+    impl Place {
+        fn new() -> Place {
+            let d = tempfile::tempdir().unwrap();
+            let trash = Trash::new(d.path().join("Trash"));
+            fs::create_dir_all(d.path().join("from")).unwrap();
+            fs::create_dir_all(d.path().join("to")).unwrap();
+            Place { d, trash }
+        }
+        fn p(&self, rel: &str) -> PathBuf {
+            self.d.path().join(rel)
+        }
+        fn file(&self, rel: &str, text: &str) -> PathBuf {
+            let p = self.p(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, text).unwrap();
+            p
+        }
+        fn job(&self, mode: Mode, items: Vec<Item>) -> Job {
+            Job {
+                mode,
+                items,
+                make_dir: None,
+                trash: self.trash.clone(),
+                force_copy: false,
+            }
+        }
+    }
+
+    fn read(p: &Path) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    fn go(job: &Job) -> Outcome {
+        run(job, &mut |_| {})
+    }
+
+    #[test]
+    fn same_place_move_is_noop() {
+        let w = Place::new();
+        let a = w.file("from/a.txt", "a");
+        let items = vec![Item::new(a.clone(), w.p("from"))];
+        assert!(plan_clashes(Mode::Move, &items).is_empty());
+        let out = go(&w.job(Mode::Move, items));
+        assert_eq!(out.skipped, std::slice::from_ref(&a));
+        assert_eq!(out.error, None);
+        assert_eq!(read(&a), "a");
+    }
+
+    #[test]
+    fn same_place_copy_is_a_clash_and_keep_both_copies() {
+        let w = Place::new();
+        let a = w.file("from/a.txt", "a");
+        let mut items = vec![Item::new(a.clone(), w.p("from"))];
+        assert_eq!(plan_clashes(Mode::Copy, &items), [0]);
+        items[0].clash = Some(Clash::Replace);
+        let out = go(&w.job(Mode::Copy, items.clone()));
+        assert_eq!(
+            out.skipped,
+            std::slice::from_ref(&a),
+            "can't replace with itself"
+        );
+        assert_eq!(read(&a), "a");
+        items[0].clash = Some(Clash::KeepBoth);
+        let out = go(&w.job(Mode::Copy, items));
+        assert_eq!(out.done, [(a.clone(), w.p("from/a (2).txt"))]);
+        assert_eq!(read(&w.p("from/a (2).txt")), "a");
+    }
+
+    #[test]
+    fn into_itself_or_child_refused() {
+        let w = Place::new();
+        fs::create_dir_all(w.p("from/f/child")).unwrap();
+        for mode in [Mode::Move, Mode::Copy] {
+            for dir in ["from/f", "from/f/child"] {
+                let job = w.job(mode, vec![Item::new(w.p("from/f"), w.p(dir))]);
+                assert!(check(&job).is_err());
+                let out = go(&job);
+                assert!(out.error.is_some());
+                assert_eq!(out.left, [w.p("from/f")]);
+                assert!(w.p("from/f/child").is_dir());
+            }
+        }
+        // As one drop made inside the folder being placed.
+        let mut job = w.job(
+            Mode::Move,
+            vec![Item::new(w.p("from/f"), w.p("from/f/new"))],
+        );
+        job.make_dir = Some(w.p("from/f/new"));
+        assert!(go(&job).error.is_some());
+        assert!(!w.p("from/f/new").exists());
+    }
+
+    #[test]
+    fn clash_skip_replace_keep_both() {
+        let w = Place::new();
+        let mut items = Vec::new();
+        for n in ["s", "r", "k"] {
+            items.push(Item::new(w.file(&format!("from/{n}"), "new"), w.p("to")));
+            w.file(&format!("to/{n}"), "old");
+        }
+        assert_eq!(plan_clashes(Mode::Move, &items), [0, 1, 2]);
+        items[0].clash = Some(Clash::Skip);
+        items[1].clash = Some(Clash::Replace);
+        items[2].clash = Some(Clash::KeepBoth);
+        let out = go(&w.job(Mode::Move, items));
+        assert_eq!(out.error, None);
+        assert_eq!(read(&w.p("to/s")), "old");
+        assert_eq!(read(&w.p("from/s")), "new");
+        assert_eq!(read(&w.p("to/r")), "new");
+        // The replaced one is in the Trash, not gone.
+        assert_eq!(read(&w.trash.files().join("r")), "old");
+        assert_eq!(read(&w.p("to/k")), "old");
+        assert_eq!(read(&w.p("to/k (2)")), "new");
+        assert_eq!(out.skipped, [w.p("from/s")]);
+        assert_eq!(out.done.len(), 2);
+    }
+
+    #[test]
+    fn duplicates_in_selection_clash() {
+        let w = Place::new();
+        let a = w.file("from/x/notes.txt", "x");
+        let b = w.file("from/y/notes.txt", "y");
+        let mut items = vec![Item::new(a, w.p("to")), Item::new(b, w.p("to"))];
+        assert_eq!(plan_clashes(Mode::Move, &items), [1]);
+        items[1].clash = Some(Clash::KeepBoth);
+        let out = go(&w.job(Mode::Move, items));
+        assert_eq!(out.error, None);
+        assert_eq!(read(&w.p("to/notes.txt")), "x");
+        assert_eq!(read(&w.p("to/notes (2).txt")), "y");
+    }
+
+    #[test]
+    fn unanswered_clash_stops() {
+        let w = Place::new();
+        let a = w.file("from/a", "new");
+        let b = w.file("from/b", "b");
+        // Appeared after the question was asked.
+        w.file("to/a", "old");
+        let out = go(&w.job(
+            Mode::Move,
+            vec![
+                Item::new(a.clone(), w.p("to")),
+                Item::new(b.clone(), w.p("to")),
+            ],
+        ));
+        assert!(out.error.unwrap().contains("appeared"));
+        assert_eq!(out.left, [a.clone(), b.clone()]);
+        assert_eq!(read(&w.p("to/a")), "old");
+        assert_eq!(read(&a), "new");
+        assert_eq!(read(&b), "b");
+    }
+
+    #[test]
+    fn error_stops_and_leaves_the_rest() {
+        if is_root() {
+            return;
+        }
+        let w = Place::new();
+        let a = w.file("from/a", "a");
+        let b = w.file("from/b", "b");
+        let c = w.file("from/c", "c");
+        fs::create_dir(w.p("ro")).unwrap();
+        fs::set_permissions(w.p("ro"), fs::Permissions::from_mode(0o555)).unwrap();
+        let out = go(&w.job(
+            Mode::Move,
+            vec![
+                Item::new(a.clone(), w.p("to")),
+                Item::new(b.clone(), w.p("ro")),
+                Item::new(c.clone(), w.p("to")),
+            ],
+        ));
+        fs::set_permissions(w.p("ro"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(out.done, [(a, w.p("to/a"))]);
+        assert_eq!(out.left, [b.clone(), c.clone()]);
+        let e = out.error.unwrap();
+        assert!(e.contains("b"), "{e}");
+        assert_eq!(read(&b), "b");
+        assert_eq!(read(&c), "c");
+    }
+
+    #[test]
+    fn replace_holding_source_refused() {
+        let w = Place::new();
+        // Placing to/A/A into to/ where to/A exists: replacing to/A would
+        // throw away the very thing being placed.
+        let inner = w.file("to/A/A", "inner");
+        let mut items = vec![Item::new(inner.clone(), w.p("to"))];
+        assert_eq!(plan_clashes(Mode::Move, &items), [0]);
+        items[0].clash = Some(Clash::Replace);
+        let out = go(&w.job(Mode::Move, items));
+        assert!(out.error.is_some());
+        assert_eq!(read(&inner), "inner");
+        assert!(!w.trash.files().exists() || fs::read_dir(w.trash.files()).unwrap().count() == 0);
+    }
+
+    #[test]
+    fn as_one_drop_makes_folder() {
+        let w = Place::new();
+        let a = w.file("from/a", "a");
+        let b = w.file("from/sub/b", "b");
+        let drop = w.p("to/Both");
+        let mut job = w.job(
+            Mode::Move,
+            vec![Item::new(a, drop.clone()), Item::new(b, drop.clone())],
+        );
+        job.make_dir = Some(drop.clone());
+        let out = go(&job);
+        assert_eq!(out.error, None);
+        assert_eq!(read(&drop.join("a")), "a");
+        assert_eq!(read(&drop.join("b")), "b");
+        // The name taken: nothing happens.
+        let c = w.file("from/c", "c");
+        let mut job = w.job(Mode::Move, vec![Item::new(c.clone(), drop.clone())]);
+        job.make_dir = Some(drop);
+        let out = go(&job);
+        assert!(out.error.is_some());
+        assert_eq!(out.left, std::slice::from_ref(&c));
+        assert_eq!(read(&c), "c");
+    }
+
+    #[test]
+    fn trash_mode_trashes() {
+        let w = Place::new();
+        let a = w.file("from/a", "a");
+        let out = go(&w.job(Mode::Trash, vec![Item::new(a.clone(), PathBuf::new())]));
+        assert_eq!(out.done, [(a.clone(), w.trash.files().join("a"))]);
+        assert!(!a.exists());
+        // The Trash can't be thrown into itself.
+        let out = go(&w.job(Mode::Trash, vec![Item::new(w.p("Trash"), PathBuf::new())]));
+        assert!(out.error.is_some());
+        assert!(w.p("Trash/files/a").exists());
+    }
+
+    #[test]
+    fn moving_out_of_trash_forgets_info() {
+        let w = Place::new();
+        let a = w.file("from/a", "a");
+        let at = w
+            .trash
+            .put(&a, std::time::SystemTime::now(), &mut none)
+            .unwrap();
+        let out = go(&w.job(Mode::Move, vec![Item::new(at, w.p("to"))]));
+        assert_eq!(out.error, None);
+        assert_eq!(read(&w.p("to/a")), "a");
+        assert!(!w.trash.info_dir().join("a.trashinfo").exists());
+    }
+
+    #[test]
+    fn forced_copy_job_reports_progress() {
+        let w = Place::new();
+        let a = w.file("from/a", &"x".repeat(3 << 20));
+        let b = w.file("from/b", "b");
+        let mut job = w.job(
+            Mode::Move,
+            vec![Item::new(a, w.p("to")), Item::new(b, w.p("to"))],
+        );
+        job.force_copy = true;
+        let mut seen = Vec::new();
+        let out = run(&job, &mut |f| seen.push(f));
+        assert_eq!(out.error, None);
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "{seen:?}");
+        assert!(seen.iter().any(|f| *f > 0.0 && *f < 0.5), "{seen:?}");
+        assert_eq!(seen.last(), Some(&1.0));
     }
 }
