@@ -1,7 +1,7 @@
 //! Where you are: a stack of places from Home inward. Each place you came
 //! through is a ring around the one you're in.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
@@ -19,6 +19,7 @@ impl Place {
             Place::Recent => "Recent".into(),
             Place::Applications => "Applications".into(),
             Place::Trash => "Trash".into(),
+            Place::Folder(p) if p.parent().is_none() => "Computer".into(),
             Place::Folder(p) => p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -37,6 +38,24 @@ impl Location {
         Location {
             stack: vec![Place::Home],
         }
+    }
+
+    /// At `path`, with a ring for each folder from Home down to it (from
+    /// the Computer drop, `/`, when it is outside Home).
+    pub fn to(home: &Path, path: &Path) -> Location {
+        let mut l = Location::home();
+        let (mut at, rel) = match path.strip_prefix(home) {
+            Ok(rel) => (home.to_path_buf(), rel),
+            Err(_) => {
+                l.enter(Place::Folder("/".into()));
+                (PathBuf::from("/"), path.strip_prefix("/").unwrap_or(path))
+            }
+        };
+        for part in rel.components() {
+            at.push(part);
+            l.enter(Place::Folder(at.clone()));
+        }
+        l
     }
 
     pub fn enter(&mut self, p: Place) {
@@ -149,6 +168,23 @@ mod tests {
             })
             .collect();
         assert_eq!(singles, [2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn going_to_a_path_builds_the_rings() {
+        let home = Path::new("/h");
+        assert_eq!(Location::to(home, Path::new("/h")).names(), ["Home"]);
+        let l = Location::to(home, Path::new("/h/Documents/School"));
+        assert_eq!(l.names(), ["Home", "Documents", "School"]);
+        assert_eq!(l.current(), &Place::Folder("/h/Documents/School".into()));
+        // Outside Home: through the Computer drop.
+        let l = Location::to(home, Path::new("/run/media/me/USB"));
+        assert_eq!(l.names(), ["Home", "Computer", "run", "media", "me", "USB"]);
+        assert_eq!(
+            Location::to(home, Path::new("/")).names(),
+            ["Home", "Computer"]
+        );
+        assert_eq!(Place::Folder("/".into()).name(), "Computer");
     }
 
     #[test]

@@ -268,14 +268,26 @@ pub fn is_installer(name: &str) -> bool {
 }
 
 /// Where Save opens, and the name in the field: the file being saved
-/// again stays where it is; else installers go to `~/Applications`,
-/// everything else to `~/Downloads` (Home if there is none).
-pub fn suggest_save(home: &Path, name: &str, file: Option<&Path>) -> (PathBuf, String) {
+/// again stays where it is; else the folder the app suggests; else
+/// installers go to `~/Applications`, everything else to `~/Downloads`
+/// (Home if there is none).
+pub fn suggest_save(
+    home: &Path,
+    name: &str,
+    file: Option<&Path>,
+    folder: Option<&Path>,
+) -> (PathBuf, String) {
     if let Some(f) = file
         && let (Some(dir), Some(n)) = (f.parent(), f.file_name())
         && f.is_absolute()
     {
         return (dir.to_path_buf(), n.to_string_lossy().into_owned());
+    }
+    if let Some(d) = folder
+        && d.is_absolute()
+        && d.is_dir()
+    {
+        return (d.to_path_buf(), name.to_string());
     }
     let downloads = home.join("Downloads");
     let dir = if is_installer(name) {
@@ -456,20 +468,23 @@ mod tests {
         let home = h.path();
         // No Downloads: Home.
         assert_eq!(
-            suggest_save(home, "a.pdf", None),
+            suggest_save(home, "a.pdf", None, None),
             (home.to_path_buf(), "a.pdf".into())
         );
         std::fs::create_dir(home.join("Downloads")).unwrap();
-        assert_eq!(suggest_save(home, "a.pdf", None).0, home.join("Downloads"));
+        assert_eq!(
+            suggest_save(home, "a.pdf", None, None).0,
+            home.join("Downloads")
+        );
         for n in ["Krita.AppImage", "x.appimage", "app.flatpakref", "foo.RPM"] {
             assert_eq!(
-                suggest_save(home, n, None).0,
+                suggest_save(home, n, None, None).0,
                 home.join("Applications"),
                 "{n}"
             );
         }
         assert_eq!(
-            suggest_save(home, "rpm-notes.txt", None).0,
+            suggest_save(home, "rpm-notes.txt", None, None).0,
             home.join("Downloads")
         );
     }
@@ -479,13 +494,35 @@ mod tests {
         let h = tempfile::tempdir().unwrap();
         let f = h.path().join("Docs/essay.odt");
         assert_eq!(
-            suggest_save(h.path(), "ignored.rpm", Some(&f)),
+            suggest_save(h.path(), "ignored.rpm", Some(&f), Some(h.path())),
             (h.path().join("Docs"), "essay.odt".into())
         );
         // A relative one is no use.
         assert_eq!(
-            suggest_save(h.path(), "x.txt", Some(Path::new("essay.odt"))).1,
+            suggest_save(h.path(), "x.txt", Some(Path::new("essay.odt")), None).1,
             "x.txt"
+        );
+    }
+
+    #[test]
+    fn save_suggestion_takes_the_apps_folder() {
+        // Chromium and Electron apps pass Save As as folder + name.
+        let h = tempfile::tempdir().unwrap();
+        let docs = h.path().join("Docs");
+        std::fs::create_dir(&docs).unwrap();
+        assert_eq!(
+            suggest_save(h.path(), "x.rpm", None, Some(&docs)),
+            (docs.clone(), "x.rpm".into())
+        );
+        // A folder that isn't there (or relative) is no use.
+        let gone = h.path().join("gone");
+        assert_eq!(
+            suggest_save(h.path(), "x.rpm", None, Some(&gone)).0,
+            h.path().join("Applications")
+        );
+        assert_eq!(
+            suggest_save(h.path(), "x.txt", None, Some(Path::new("Docs"))).0,
+            h.path().to_path_buf()
         );
     }
 

@@ -261,19 +261,10 @@ impl State {
         apps: Vec<App>,
         trash: Trash,
     ) -> State {
-        let mut location = Location::home();
-        if let Some(start) = start.filter(|s| s != &home) {
-            match start.strip_prefix(&home) {
-                Ok(rel) => {
-                    let mut p = home.clone();
-                    for part in rel.components() {
-                        p.push(part);
-                        location.enter(Place::Folder(p.clone()));
-                    }
-                }
-                Err(_) => location.enter(Place::Folder(start)),
-            }
-        }
+        let location = match start.filter(|s| s != &home) {
+            Some(start) => Location::to(&home, &start),
+            None => Location::home(),
+        };
         State {
             location,
             show_hidden: false,

@@ -85,10 +85,17 @@ impl State {
     /// A picker for `pick`: Open and folders start on Recent, Save on the
     /// suggested drop with the name filled in.
     pub fn picker(pick: Pick, home: PathBuf, seen: Seen, trash: Trash, mime: MimeDb) -> State {
+        let folder = pick.folder.as_deref();
         let (start, name) = match pick.kind {
-            Kind::Open | Kind::Folder => (None, String::new()),
+            // The app's folder, if it is one; else Recent.
+            Kind::Open | Kind::Folder => (
+                folder
+                    .filter(|d| d.is_absolute() && d.is_dir())
+                    .map(Path::to_path_buf),
+                String::new(),
+            ),
             Kind::Save => {
-                let (dir, name) = suggest_save(&home, &pick.name, pick.file.as_deref());
+                let (dir, name) = suggest_save(&home, &pick.name, pick.file.as_deref(), folder);
                 (Some(dir), name)
             }
             Kind::SaveFiles => {
@@ -97,7 +104,10 @@ impl State {
                     .first()
                     .map(|f| f.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                (Some(suggest_save(&home, &first, None).0), String::new())
+                (
+                    Some(suggest_save(&home, &first, None, folder).0),
+                    String::new(),
+                )
             }
         };
         // "Save into Applications" means the real ~/Applications folder.
@@ -106,11 +116,16 @@ impl State {
         {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut state = State::new(start, home, seen, Vec::new(), trash);
-        if matches!(pick.kind, Kind::Open | Kind::Folder) {
-            state.location = Location::home();
-            state.location.enter(Place::Recent);
-        }
+        let location = match &start {
+            Some(dir) => Location::to(&home, dir),
+            None => {
+                let mut l = Location::home();
+                l.enter(Place::Recent);
+                l
+            }
+        };
+        let mut state = State::new(None, home, seen, Vec::new(), trash);
+        state.location = location;
         state.picker = Some(Picking {
             filter: pick.filter,
             pick,
@@ -402,6 +417,19 @@ mod tests {
         }
     }
 
+    /// A picker in an existing home (no fixture files).
+    fn fx_in(home: &Path, pick: Pick) -> Fx {
+        let state_dir = tempfile::tempdir().unwrap();
+        let seen = Seen::load(&state_dir.path().join("seen.tsv"));
+        let trash = Trash::new(home.join(".local/share/Trash"));
+        let state = State::picker(pick, home.to_path_buf(), seen, trash, MimeDb::default());
+        Fx {
+            home: tempfile::tempdir().unwrap(),
+            _state_dir: state_dir,
+            state,
+        }
+    }
+
     fn pick(kind: Kind) -> Pick {
         Pick {
             kind,
@@ -477,6 +505,32 @@ mod tests {
         let apps = f.home.path().join("Applications");
         assert!(apps.is_dir(), "the real Applications folder is made");
         assert_eq!(f.state.location.current(), &Place::Folder(apps));
+    }
+
+    #[test]
+    fn the_apps_folder_is_where_it_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let docs = home.path().join("Documents");
+        fs::create_dir(&docs).unwrap();
+        for kind in [Kind::Open, Kind::Folder, Kind::Save, Kind::SaveFiles] {
+            let mut p = pick(kind);
+            p.folder = Some(docs.clone());
+            p.name = "a.rpm".into();
+            let f = fx_in(home.path(), p);
+            assert_eq!(
+                f.state.location.current(),
+                &Place::Folder(docs.clone()),
+                "{kind:?}"
+            );
+            assert_eq!(f.state.location.names(), ["Home", "Documents"]);
+        }
+        // Not a folder: as before.
+        let mut p = pick(Kind::Open);
+        p.folder = Some(home.path().join("nope"));
+        assert_eq!(
+            fx_in(home.path(), p).state.location.current(),
+            &Place::Recent
+        );
     }
 
     #[test]
