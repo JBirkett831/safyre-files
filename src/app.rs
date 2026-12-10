@@ -286,7 +286,7 @@ impl App {
     }
 
     fn click(&mut self) {
-        let target = scene::hit(&self.scene, self.pointer.0, self.pointer.1);
+        let target = self.target();
         let now = Instant::now();
         let double = self
             .last_click
@@ -370,8 +370,7 @@ impl App {
                 }
                 Key::Named(NamedKey::ArrowUp) if searching => self.act(Action::Next(-1)),
                 Key::Named(NamedKey::Space) if !save && !searching => {
-                    if let Target::File(i) = scene::hit(&self.scene, self.pointer.0, self.pointer.1)
-                    {
+                    if let Target::File(i) = self.target() {
                         self.act(Action::Peek(Some(i)));
                     }
                 }
@@ -435,7 +434,7 @@ impl App {
             Key::Named(NamedKey::F2) if !asking => self.act(Action::Rename),
             Key::Named(NamedKey::Enter) if searching => self.act(Action::Confirm),
             Key::Named(NamedKey::Enter) if !asking => {
-                if let Target::File(i) = scene::hit(&self.scene, self.pointer.0, self.pointer.1) {
+                if let Target::File(i) = self.target() {
                     self.act(Action::Open(i));
                 }
             }
@@ -444,12 +443,10 @@ impl App {
             }
             Key::Named(NamedKey::ArrowUp) if searching => self.act(Action::Next(-1)),
             // Space peeks at the file under the pointer, else the one carried.
-            Key::Named(NamedKey::Space) if !searching && !asking => {
-                match scene::hit(&self.scene, self.pointer.0, self.pointer.1) {
-                    Target::File(i) => self.act(Action::Peek(Some(i))),
-                    _ => self.act(Action::Peek(None)),
-                }
-            }
+            Key::Named(NamedKey::Space) if !searching && !asking => match self.target() {
+                Target::File(i) => self.act(Action::Peek(Some(i))),
+                _ => self.act(Action::Peek(None)),
+            },
             Key::Character(c) if ctrl && c.eq_ignore_ascii_case("h") => {
                 self.act(Action::ToggleHidden)
             }
@@ -472,6 +469,19 @@ impl App {
             scene::Item::Drop { glow, .. } | scene::Item::Bead { glow, .. } => *glow >= 0.67,
             _ => false,
         })
+    }
+
+    /// What is under the pointer now. The scene is laid out afresh first:
+    /// a refresh since the last frame may have changed the list, and an
+    /// index from the old one would open the wrong thing.
+    fn target(&mut self) -> Target {
+        if let Some(gpu) = &self.gpu {
+            let scale = gpu.window.scale_factor() as f32;
+            let size = gpu.window.inner_size();
+            let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
+            self.scene = scene::build(&mut self.state, w, h, SystemTime::now());
+        }
+        scene::hit(&self.scene, self.pointer.0, self.pointer.1)
     }
 
     fn draw(&mut self) {
