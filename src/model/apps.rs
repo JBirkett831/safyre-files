@@ -192,7 +192,7 @@ fn parse(id: &str, file: &Path) -> Option<App> {
         }
         if let Some((k, v)) = line.split_once('=') {
             keys.entry(k.trim().to_string())
-                .or_insert_with(|| v.trim().to_string());
+                .or_insert_with(|| unescape(v.trim()));
         }
     }
     let yes = |k: &str| keys.get(k).is_some_and(|v| v == "true");
@@ -243,13 +243,45 @@ fn parse(id: &str, file: &Path) -> Option<App> {
     })
 }
 
+/// A desktop-file string value with `\s`, `\n`, `\t`, `\r` and `\\`
+/// undone; any other backslash is kept (for `\;` lists and Exec quoting).
+fn unescape(v: &str) -> String {
+    let mut out = String::new();
+    let mut chars = v.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(o) => {
+                out.push('\\');
+                out.push(o);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 /// The program and arguments for an `Exec=` line opening `file`: `%f`/`%F`
 /// become the file's path and `%u`/`%U` its `file://` URI, each one whole
 /// argument (never through a shell); other field codes are dropped. With no
 /// file code the path goes last (as GLib does). `None` if empty.
 pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
-    let path = file.to_string_lossy().into_owned();
-    let uri = file_uri(file);
+    expand(exec, Some(file))
+}
+
+/// `exec` with its field codes filled from `file`, or (no file) dropped,
+/// also inside a longer argument (`--file=%f` → `--file=`).
+fn expand(exec: &str, file: Option<&Path>) -> Option<(String, Vec<String>)> {
+    let path = file.map(|f| f.to_string_lossy().into_owned());
+    let uri = file.map(file_uri);
     let mut used = false;
     let mut args = Vec::new();
     for (arg, quoted) in exec_words(exec) {
@@ -262,13 +294,14 @@ pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
             }
             match chars.next() {
                 Some('%') => out.push('%'),
-                Some(code @ ('f' | 'F' | 'u' | 'U')) if !used => {
+                Some(code @ ('f' | 'F' | 'u' | 'U')) if !used && file.is_some() => {
                     used = true;
                     let value = if matches!(code, 'f' | 'F') {
-                        &path
+                        path.as_deref()
                     } else {
-                        &uri
-                    };
+                        uri.as_deref()
+                    }
+                    .unwrap_or_default();
                     if !quoted || arg.len() == 2 {
                         out.push_str(value);
                     } else {
@@ -292,7 +325,7 @@ pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
     if args.is_empty() {
         return None;
     }
-    if !used {
+    if let Some(path) = path.filter(|_| !used) {
         args.push(path);
     }
     let program = args.remove(0);
@@ -358,21 +391,7 @@ fn exec_words(exec: &str) -> Vec<(String, bool)> {
 /// The program and arguments for an `Exec=` line, with field codes
 /// (`%f`, `%u`, …) dropped and quoting undone. `None` if empty.
 pub fn exec_command(exec: &str) -> Option<(String, Vec<String>)> {
-    let args: Vec<String> = exec_words(exec).into_iter().map(|a| a.0).collect();
-    // Field codes: a whole-argument code is dropped; "%%" is a percent.
-    const CODES: &[&str] = &[
-        "%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m",
-    ];
-    let mut args: Vec<String> = args
-        .into_iter()
-        .filter(|a| !CODES.contains(&a.as_str()))
-        .map(|a| a.replace("%%", "%"))
-        .collect();
-    if args.is_empty() {
-        return None;
-    }
-    let program = args.remove(0);
-    Some((program, args))
+    expand(exec, None)
 }
 
 /// The file for an icon name: an absolute path as is, else the biggest
@@ -652,6 +671,33 @@ mod tests {
             Some(("sh".into(), vec!["-c".into(), "say \"hi\"".into()]))
         );
         assert_eq!(exec_command("  %U "), None);
+    }
+
+    #[test]
+    fn exec_command_drops_codes_inside_an_argument() {
+        assert_eq!(
+            exec_command("app --file=%f --icon=%i 100%%"),
+            Some((
+                "app".into(),
+                vec!["--file=".into(), "--icon=".into(), "100%".into()]
+            ))
+        );
+    }
+
+    #[test]
+    fn desktop_escapes_are_undone() {
+        let d = tempfile::tempdir().unwrap();
+        write(
+            d.path(),
+            "a.desktop",
+            "[Desktop Entry]\nType=Application\nName=My\\sApp\nExec=\"/opt/My\\sApp/run\" \"a\\\\\\\\b\"\n",
+        );
+        let app = &load_apps(&[d.path().to_path_buf()])[0];
+        assert_eq!(app.name, "My App");
+        assert_eq!(
+            exec_command(&app.exec),
+            Some(("/opt/My App/run".into(), vec!["a\\b".into()]))
+        );
     }
 
     #[test]
