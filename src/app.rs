@@ -605,12 +605,7 @@ impl ApplicationHandler<Wake> for App {
 /// Start a program, detached; reap it when it exits. False if it couldn't
 /// start.
 fn spawn(program: &str, args: &[std::ffi::OsString]) -> bool {
-    match Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .spawn()
-    {
+    match launcher(program, args).spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
             true
@@ -622,9 +617,31 @@ fn spawn(program: &str, args: &[std::ffi::OsString]) -> bool {
     }
 }
 
+/// The command for a launch: in a process group of its own, so it lives on
+/// when the terminal Files was started from closes or gets Ctrl+C.
+fn launcher(program: &str, args: &[std::ffi::OsString]) -> Command {
+    use std::os::unix::process::CommandExt;
+    let mut c = Command::new(program);
+    c.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .process_group(0);
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launched_apps_get_a_process_group_of_their_own() {
+        let mut child = launcher("sleep", &["5".into()]).spawn().unwrap();
+        let pid = rustix::process::Pid::from_child(&child);
+        let group = rustix::process::getpgid(Some(pid)).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(group, pid);
+    }
 
     #[test]
     fn the_answer_is_sent_once_and_closed() {
