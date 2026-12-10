@@ -253,4 +253,5 @@ Final: minor (deferred): launched apps share Files' process group (die with a te
 Final: minor (deferred): start path breaks rings when $HOME is a symlink (home not canonicalised)
 Final: minor (deferred): .expect on GL config panics instead of an error
 Final: minor (deferred): weak glows also wobble with the pulse (plan: only ≥0.67); halo 0.24 vs plan 0.16
+Minors pass (branch f1-minors, 2026-12-10): fixed non-UTF-8 names (64b3ea0, also F5's Open with), Exec \s/\\ escapes + codes inside an argument (77440d5), CJK/emoji label width (8eed016), Recent glows by birth not edit (278f886), stale click index (23e8c22), failed launch keeps glow + says so (a8b03ae), own process group (e3f692e), $HOME link (2e27499), only strong glows breathe (6fd0d9f). Skipped: emoji boxes (needs a fallback font; fontdue can't draw colour emoji); GL config .expect (glutin-winit's picker must return a Config). Gone: halo 0.24 (now the owner's golden 0.75 light).
 ```
