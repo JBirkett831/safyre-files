@@ -234,7 +234,9 @@ impl App {
             Effect::None => {}
             Effect::Redraw => self.redraw(),
             Effect::Spawn(program, args) => {
-                spawn(&program, &args);
+                let ok = spawn(&program, &args);
+                let effect = self.state.launched(&program, ok);
+                self.apply(effect);
                 self.redraw();
             }
             Effect::Run(job) => {
@@ -600,8 +602,9 @@ impl ApplicationHandler<Wake> for App {
     }
 }
 
-/// Start a program, detached; reap it when it exits.
-fn spawn(program: &str, args: &[std::ffi::OsString]) {
+/// Start a program, detached; reap it when it exits. False if it couldn't
+/// start.
+fn spawn(program: &str, args: &[std::ffi::OsString]) -> bool {
     match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -610,8 +613,12 @@ fn spawn(program: &str, args: &[std::ffi::OsString]) {
     {
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
+            true
         }
-        Err(e) => eprintln!("safyre-files: can't start {program}: {e}"),
+        Err(e) => {
+            eprintln!("safyre-files: can't start {program}: {e}");
+            false
+        }
     }
 }
 

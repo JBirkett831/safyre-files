@@ -426,7 +426,7 @@ impl State {
                     return self.say("That app can't be started");
                 };
                 self.open_with = None;
-                self.seen.mark(&o.path, now);
+                self.mark_opened(&o.path, now);
                 self.selection.retain(|p| p.path != o.path);
                 self.cache = None;
                 if o.make_default

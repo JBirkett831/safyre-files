@@ -58,6 +58,10 @@ impl Seen {
         self.times.insert(p.to_path_buf(), when);
     }
 
+    pub fn forget(&mut self, p: &Path) {
+        self.times.remove(p);
+    }
+
     pub fn get(&self, p: &Path) -> Option<SystemTime> {
         self.times.get(p).copied()
     }

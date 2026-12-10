@@ -300,6 +300,9 @@ pub struct State {
     pub ask: Option<Asking>,
     /// A short note shown until the next click.
     pub message: Option<String>,
+    /// What the last launch opened, and when it was seen before: put back
+    /// if the launch fails.
+    opened: Option<(PathBuf, Option<SystemTime>)>,
     pub busy: Option<Busy>,
     /// Picker mode: what the app asked for.
     pub picker: Option<Picking>,
@@ -388,6 +391,7 @@ impl State {
             typing: None,
             ask: None,
             message: None,
+            opened: None,
             busy: None,
             picker: None,
             cache: None,
@@ -967,7 +971,7 @@ impl State {
                     };
                     let mut args: Vec<std::ffi::OsString> =
                         args.into_iter().map(Into::into).collect();
-                    self.seen.mark(&file, now);
+                    self.mark_opened(&file, now);
                     if terminal {
                         args.insert(0, program.into());
                         Effect::Spawn(TERMINAL.into(), args)
@@ -975,7 +979,7 @@ impl State {
                         Effect::Spawn(program, args)
                     }
                 } else if let Some(path) = file.path {
-                    self.seen.mark(&path, now);
+                    self.mark_opened(&path, now);
                     Effect::Spawn("xdg-open".into(), vec![path.into()])
                 } else {
                     return Effect::None;
@@ -1099,6 +1103,29 @@ impl State {
                 }
             }
         }
+    }
+
+    /// `p` is being opened: it stops glowing (until a failed launch).
+    pub(crate) fn mark_opened(&mut self, p: &Path, now: SystemTime) {
+        self.opened = Some((p.to_path_buf(), self.seen.get(p)));
+        self.seen.mark(p, now);
+    }
+
+    /// How the last [`Effect::Spawn`] went. If `program` couldn't start,
+    /// what it was opening glows as before and you are told.
+    pub fn launched(&mut self, program: &str, ok: bool) -> Effect {
+        let opened = self.opened.take();
+        if ok {
+            return Effect::None;
+        }
+        if let Some((p, before)) = opened {
+            match before {
+                Some(t) => self.seen.mark(&p, t),
+                None => self.seen.forget(&p),
+            }
+            self.cache = None;
+        }
+        self.say(&format!("Couldn't start {program}"))
     }
 
     fn say(&mut self, what: &str) -> Effect {
@@ -1793,6 +1820,27 @@ mod tests {
             f.state.on_action(Action::Open(i), now),
             Effect::Spawn("xdg-open".into(), vec![odd.into()])
         );
+    }
+
+    #[test]
+    fn a_launch_that_fails_leaves_the_glow_and_says_so() {
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let todo = f.home.path().join("todo.txt");
+        f.state.on_action(Action::Open(0), now);
+        f.state.launched("xdg-open", false);
+        assert_eq!(f.state.seen.get(&todo), None);
+        assert_eq!(f.state.message.as_deref(), Some("Couldn't start xdg-open"));
+        // Seen before: that time comes back.
+        let before = now - Duration::from_secs(60);
+        f.state.seen.mark(&todo, before);
+        f.state.on_action(Action::Open(0), now);
+        f.state.launched("xdg-open", false);
+        assert_eq!(f.state.seen.get(&todo), Some(before));
+        // A launch that works keeps it seen.
+        f.state.on_action(Action::Open(0), now);
+        assert_eq!(f.state.launched("xdg-open", true), Effect::None);
+        assert_eq!(f.state.seen.get(&todo), Some(now));
     }
 
     #[test]
