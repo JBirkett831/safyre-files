@@ -164,18 +164,48 @@ pub fn peek_names(dir: &Path, show_hidden: bool, n: usize) -> Vec<String> {
         .collect()
 }
 
-/// `name` cut to `max_chars`, ending in "…" when cut. Newlines become spaces.
+/// `name` cut to `max_chars` Latin-letter widths, ending in "…" when cut;
+/// a CJK character or emoji counts as two. Newlines become spaces.
 pub fn truncate_label(name: &str, max_chars: usize) -> String {
     let clean: String = name
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    if clean.chars().count() <= max_chars {
+    if clean.chars().map(width).sum::<usize>() <= max_chars {
         return clean;
     }
-    let mut cut: String = clean.chars().take(max_chars.saturating_sub(1)).collect();
+    let mut cut = String::new();
+    let mut used = 1; // the "…"
+    for c in clean.chars() {
+        used += width(c);
+        if used > max_chars {
+            break;
+        }
+        cut.push(c);
+    }
     cut.push('…');
     cut
+}
+
+/// How many Latin-letter widths `c` takes: 2 for East Asian wide
+/// characters and emoji, else 1.
+fn width(c: char) -> usize {
+    let wide = matches!(c as u32,
+        0x1100..=0x115F
+        | 0x2E80..=0x303E
+        | 0x3041..=0x33FF
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF
+        | 0xAC00..=0xD7A3
+        | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE4F
+        | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6
+        | 0x1F300..=0x1F64F
+        | 0x1F900..=0x1F9FF
+        | 0x20000..=0x3FFFD);
+    if wide { 2 } else { 1 }
 }
 
 #[cfg(test)]
@@ -294,6 +324,9 @@ mod tests {
         assert_eq!(truncate_label("abcdefghij", 5), "abcd…");
         assert_eq!(truncate_label("abc", 5), "abc");
         assert_eq!(truncate_label("a\nb", 9), "a b");
-        assert_eq!(truncate_label("🌊🌊🌊🌊", 3), "🌊🌊…");
+        assert_eq!(truncate_label("🌊🌊🌊🌊", 5), "🌊🌊…");
+        assert_eq!(truncate_label("🌊🌊", 4), "🌊🌊");
+        assert_eq!(truncate_label("日本語のファイル", 7), "日本語…");
+        assert_eq!(truncate_label("日本語", 6), "日本語");
     }
 }
