@@ -2,6 +2,7 @@
 //! folders (system, Flatpak, the user's own).
 
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -273,18 +274,25 @@ fn unescape(v: &str) -> String {
 /// become the file's path and `%u`/`%U` its `file://` URI, each one whole
 /// argument (never through a shell); other field codes are dropped. With no
 /// file code the path goes last (as GLib does). `None` if empty.
-pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<String>)> {
+/// A name that isn't UTF-8 is passed as it is when its code is a whole
+/// argument.
+pub fn exec_with(exec: &str, file: &Path) -> Option<(String, Vec<OsString>)> {
     expand(exec, Some(file))
 }
 
 /// `exec` with its field codes filled from `file`, or (no file) dropped,
 /// also inside a longer argument (`--file=%f` → `--file=`).
-fn expand(exec: &str, file: Option<&Path>) -> Option<(String, Vec<String>)> {
+fn expand(exec: &str, file: Option<&Path>) -> Option<(String, Vec<OsString>)> {
     let path = file.map(|f| f.to_string_lossy().into_owned());
     let uri = file.map(file_uri);
     let mut used = false;
-    let mut args = Vec::new();
+    let mut args: Vec<OsString> = Vec::new();
     for (arg, quoted) in exec_words(exec) {
+        if let Some(f) = file.filter(|_| !used && (arg == "%f" || arg == "%F")) {
+            used = true;
+            args.push(f.into());
+            continue;
+        }
         let mut out = String::new();
         let mut chars = arg.chars().peekable();
         while let Some(c) = chars.next() {
@@ -319,16 +327,16 @@ fn expand(exec: &str, file: Option<&Path>) -> Option<(String, Vec<String>)> {
         }
         // A whole-argument code that was dropped leaves no argument.
         if !out.is_empty() || !arg.starts_with('%') || arg.starts_with("%%") {
-            args.push(out);
+            args.push(out.into());
         }
     }
     if args.is_empty() {
         return None;
     }
-    if let Some(path) = path.filter(|_| !used) {
-        args.push(path);
+    if let Some(f) = file.filter(|_| !used) {
+        args.push(f.into());
     }
-    let program = args.remove(0);
+    let program = args.remove(0).to_string_lossy().into_owned();
     Some((program, args))
 }
 
@@ -391,7 +399,12 @@ fn exec_words(exec: &str) -> Vec<(String, bool)> {
 /// The program and arguments for an `Exec=` line, with field codes
 /// (`%f`, `%u`, …) dropped and quoting undone. `None` if empty.
 pub fn exec_command(exec: &str) -> Option<(String, Vec<String>)> {
-    expand(exec, None)
+    let (program, args) = expand(exec, None)?;
+    let args = args
+        .into_iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    Some((program, args))
 }
 
 /// The file for an icon name: an absolute path as is, else the biggest
@@ -806,6 +819,14 @@ mod tests {
             args,
             ["file:///h/%24%28rm%20-rf%20~%29%3B%20%22x%22%20%25f%0A.txt"]
         );
+    }
+
+    #[test]
+    fn exec_with_passes_a_non_utf8_name_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let f = Path::new(std::ffi::OsStr::from_bytes(b"/h/caf\xe9.txt"));
+        assert_eq!(exec_with("ed %f", f), Some(("ed".into(), vec![f.into()])));
+        assert_eq!(exec_with("ed", f), Some(("ed".into(), vec![f.into()])));
     }
 
     #[test]

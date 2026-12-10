@@ -277,7 +277,7 @@ impl App {
                 self.redraw();
             }
             Effect::Copy(text) => {
-                spawn("wl-copy", &["--".into(), text]);
+                spawn("wl-copy", &["--".into(), text.into()]);
                 self.redraw();
             }
         }
@@ -601,7 +601,7 @@ impl ApplicationHandler<Wake> for App {
 }
 
 /// Start a program, detached; reap it when it exits.
-fn spawn(program: &str, args: &[String]) {
+fn spawn(program: &str, args: &[std::ffi::OsString]) {
     match Command::new(program)
         .args(args)
         .stdin(Stdio::null())

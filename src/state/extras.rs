@@ -440,7 +440,7 @@ impl State {
                     );
                 }
                 if app.terminal {
-                    args.insert(0, program);
+                    args.insert(0, program.into());
                     Effect::Spawn(TERMINAL.into(), args)
                 } else {
                     Effect::Spawn(program, args)
@@ -533,10 +533,7 @@ mod tests {
         let gimp = app_index(&f, "GIMP");
         let path = f.home.path().join("cat pic.png");
         let e = f.state.on_action(Action::With(With::App(gimp)), now);
-        assert_eq!(
-            e,
-            Effect::Spawn("gimp".into(), vec![path.to_string_lossy().into_owned()])
-        );
+        assert_eq!(e, Effect::Spawn("gimp".into(), vec![path.clone().into()]));
         assert!(f.state.open_with.is_none());
         assert!(f.state.selection.is_empty(), "put back down once opened");
         assert!(f.state.seen.get(&path).is_some(), "opening ends its glow");
@@ -604,10 +601,7 @@ mod tests {
         let e = f.state.on_action(Action::With(With::App(shell)), now);
         assert_eq!(
             e,
-            Effect::Spawn(
-                TERMINAL.into(),
-                vec!["htop".into(), path.to_string_lossy().into_owned()]
-            )
+            Effect::Spawn(TERMINAL.into(), vec!["htop".into(), path.clone().into()])
         );
     }
 

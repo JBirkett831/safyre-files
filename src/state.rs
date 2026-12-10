@@ -142,7 +142,7 @@ pub enum Action {
 pub enum Effect {
     None,
     Redraw,
-    Spawn(String, Vec<String>),
+    Spawn(String, Vec<std::ffi::OsString>),
     /// Hand this to the worker.
     Run(Job),
     /// Put this text on the clipboard.
@@ -962,19 +962,21 @@ impl State {
                 let effect = if let Some(app) = file.app.and_then(|i| self.apps.get(i)) {
                     let file = app.file.clone();
                     let terminal = app.terminal;
-                    let Some((program, mut args)) = exec_command(&app.exec) else {
+                    let Some((program, args)) = exec_command(&app.exec) else {
                         return Effect::None;
                     };
+                    let mut args: Vec<std::ffi::OsString> =
+                        args.into_iter().map(Into::into).collect();
                     self.seen.mark(&file, now);
                     if terminal {
-                        args.insert(0, program);
+                        args.insert(0, program.into());
                         Effect::Spawn(TERMINAL.into(), args)
                     } else {
                         Effect::Spawn(program, args)
                     }
                 } else if let Some(path) = file.path {
                     self.seen.mark(&path, now);
-                    Effect::Spawn("xdg-open".into(), vec![path.to_string_lossy().into_owned()])
+                    Effect::Spawn("xdg-open".into(), vec![path.into()])
                 } else {
                     return Effect::None;
                 };
@@ -1763,10 +1765,34 @@ mod tests {
         let effect = f.state.on_action(Action::Open(0), now);
         assert_eq!(
             effect,
-            Effect::Spawn("xdg-open".into(), vec![todo.to_string_lossy().into()])
+            Effect::Spawn("xdg-open".into(), vec![todo.clone().into()])
         );
         assert_eq!(f.state.seen.get(&todo), Some(now));
         assert_eq!(f.state.contents(now).files[0].glow, 0.0);
+    }
+
+    #[test]
+    fn a_non_utf8_name_is_opened_as_it_is() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut f = fixture();
+        let now = SystemTime::now();
+        let odd = f
+            .home
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+        fs::write(&odd, "").unwrap();
+        f.state.refresh();
+        let i = f
+            .state
+            .contents(now)
+            .files
+            .iter()
+            .position(|s| s.path.as_ref() == Some(&odd))
+            .unwrap();
+        assert_eq!(
+            f.state.on_action(Action::Open(i), now),
+            Effect::Spawn("xdg-open".into(), vec![odd.into()])
+        );
     }
 
     #[test]
