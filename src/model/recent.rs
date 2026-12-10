@@ -35,6 +35,9 @@ pub struct RecentItem {
     pub path: PathBuf,
     pub kind: Kind,
     pub when: SystemTime,
+    /// When the newest thing it stands for was made: what glows (an edit
+    /// isn't new).
+    pub born: SystemTime,
     /// "Home › meniscus › docs"
     pub trail: String,
 }
@@ -73,7 +76,7 @@ pub(crate) fn scan_budget(
     times: &dyn Times,
     budget: usize,
 ) -> Vec<RecentItem> {
-    let mut found: HashMap<PathBuf, (Kind, SystemTime)> = HashMap::new();
+    let mut found: HashMap<PathBuf, (Kind, SystemTime, SystemTime)> = HashMap::new();
     let mut walk = Walk {
         home,
         now,
@@ -84,11 +87,12 @@ pub(crate) fn scan_budget(
     walk.folder(home, 0, None);
     let mut items: Vec<RecentItem> = found
         .into_iter()
-        .map(|(path, (kind, when))| RecentItem {
+        .map(|(path, (kind, when, born))| RecentItem {
             trail: trail(home, &path),
             path,
             kind,
             when,
+            born,
         })
         .collect();
     items.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.path.cmp(&b.path)));
@@ -104,7 +108,7 @@ struct Walk<'a> {
     home: &'a Path,
     now: SystemTime,
     times: &'a dyn Times,
-    found: &'a mut HashMap<PathBuf, (Kind, SystemTime)>,
+    found: &'a mut HashMap<PathBuf, (Kind, SystemTime, SystemTime)>,
     /// Entries still allowed to be read.
     left: usize,
 }
@@ -114,11 +118,10 @@ impl Walk<'_> {
         self.now.duration_since(t).map_or(true, |age| age < WINDOW)
     }
 
-    fn add(&mut self, path: PathBuf, kind: Kind, when: SystemTime) {
-        let slot = self.found.entry(path).or_insert((kind, when));
-        if when > slot.1 {
-            slot.1 = when;
-        }
+    fn add(&mut self, path: PathBuf, kind: Kind, when: SystemTime, born: SystemTime) {
+        let slot = self.found.entry(path).or_insert((kind, when, born));
+        slot.1 = slot.1.max(when);
+        slot.2 = slot.2.max(born);
     }
 
     /// Walk `dir`; `project` is the nearest project folder around it.
@@ -153,17 +156,18 @@ impl Walk<'_> {
                 }
                 let born = self.times.born(&path);
                 if self.recent(born) {
-                    self.add(path, Kind::Folder, born);
+                    self.add(path, Kind::Folder, born, born);
                 } else if depth + 1 < MAX_DEPTH {
                     self.folder(&path, depth + 1, project);
                 }
             } else if ft.is_file() {
-                let when = self.times.modified(&path).max(self.times.born(&path));
+                let born = self.times.born(&path);
+                let when = self.times.modified(&path).max(born);
                 if !self.recent(when) {
                     continue;
                 }
                 let (target, kind) = self.roll_up(&path, project);
-                self.add(target, kind, when);
+                self.add(target, kind, when, born);
             }
         }
     }
@@ -296,6 +300,27 @@ mod tests {
         h.file("meniscus/src/b.rs", Some(hours_ago(2)));
         assert_eq!(h.rel(), ["meniscus"]);
         assert_eq!(h.scan()[0].kind, Kind::Folder);
+    }
+
+    #[test]
+    fn an_edit_is_recent_but_not_new() {
+        let mut h = Home::new();
+        h.file("meniscus/Cargo.toml", None);
+        h.file("meniscus/src/a.rs", Some(hours_ago(1)));
+        h.file("todo.txt", Some(hours_ago(2)));
+        let items = h.scan();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.born < hours_ago(72)), "{items:?}");
+        // A file made lately makes its project new.
+        let b = h.p("meniscus/src/b.rs");
+        fs::write(&b, "").unwrap();
+        h.times.0.insert(b, (hours_ago(1), hours_ago(1)));
+        let m = h
+            .scan()
+            .into_iter()
+            .find(|i| i.path == h.p("meniscus"))
+            .unwrap();
+        assert!(m.born >= hours_ago(1) - Duration::from_secs(5));
     }
 
     #[test]

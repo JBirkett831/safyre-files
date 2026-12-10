@@ -499,7 +499,7 @@ impl State {
                 for item in recent::scan(&self.home, now) {
                     let shown = Shown {
                         name: file_name(&item.path),
-                        glow: glow(item.when, self.seen.get(&item.path), now),
+                        glow: glow(item.born, self.seen.get(&item.path), now),
                         peek: vec![item.trail.clone()],
                         inside: vec![],
                         place: (item.kind == Kind::Folder)
