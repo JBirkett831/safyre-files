@@ -37,7 +37,9 @@ float ell(vec2 p, vec2 r) {
 // not a darker shadow (a grey one couldn't be told from the shadow).
 const vec3 GLOW_RGB = vec3(0.98, 0.72, 0.18);
 float halo(float d) {
-    return glow * pulse * 0.75 * (1.0 - smoothstep(0.0, 24.0, d)) * step(0.0, d);
+    // Only a strong glow (a day old or less) breathes.
+    float breath = glow >= 0.67 ? pulse : 1.0;
+    return glow * breath * 0.75 * (1.0 - smoothstep(0.0, 24.0, d)) * step(0.0, d);
 }
 
 
