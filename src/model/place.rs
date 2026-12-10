@@ -47,7 +47,12 @@ impl Location {
     /// the Computer drop, `/`, when it is outside Home).
     pub fn to(home: &Path, path: &Path) -> Location {
         let mut l = Location::home();
-        let (mut at, rel) = match path.strip_prefix(home) {
+        // A start path comes canonicalised; Home may be a link.
+        let real = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        let (mut at, rel) = match path
+            .strip_prefix(home)
+            .or_else(|_| path.strip_prefix(&real))
+        {
             Ok(rel) => (home.to_path_buf(), rel),
             Err(_) => {
                 l.enter(Place::Folder("/".into()));
@@ -188,6 +193,19 @@ mod tests {
             ["Home", "Computer"]
         );
         assert_eq!(Place::Folder("/".into()).name(), "Computer");
+    }
+
+    #[test]
+    fn a_home_that_is_a_link_still_has_its_rings() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("real");
+        std::fs::create_dir_all(real.join("Documents")).unwrap();
+        let home = d.path().join("home");
+        std::os::unix::fs::symlink(&real, &home).unwrap();
+        // The start path comes canonicalised: through the real folder.
+        let l = Location::to(&home, &real.join("Documents"));
+        assert_eq!(l.names(), ["Home", "Documents"]);
+        assert_eq!(l.current(), &Place::Folder(home.join("Documents")));
     }
 
     #[test]
